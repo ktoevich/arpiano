@@ -10,13 +10,13 @@ on:
 jobs:
   build:
     name: Build & Package unsigned IPA
-    runs-on: macos-14
+    runs-on: macos-13
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Select Xcode Version
-        run: sudo xcode-select -s /Applications/Xcode_15.4.app
+        run: sudo xcode-select -s /Applications/Xcode_15.2.app
 
       - name: Build ARPiano App (.app)
         working-directory: ios_piano
@@ -45,9 +45,3 @@ jobs:
           name: ARPiano-iOS-IPA
           path: ios_piano/ARPiano.ipa
           retention-days: 14
-
-      - name: Upload Release Asset (on Release / Tag)
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ios_piano/ARPiano.ipa
