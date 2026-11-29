@@ -9,9 +9,9 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
     @Published public var numOctaves: Int = 2
     @Published public var trackedFingertips: [TrackedFingertip] = []
     
-    public let audio = AudioEngine()
-    public let surfaceManager = ARSurfaceManager()
-    public let handTracker = VisionHandPoseTracker()
+    public var audio = AudioEngine()
+    public var surfaceManager = ARSurfaceManager()
+    public var handTracker = VisionHandPoseTracker()
     public var trainer = MelodyTrainerModel()
     
     public var keyboardModel: PianoKeyboardModel
