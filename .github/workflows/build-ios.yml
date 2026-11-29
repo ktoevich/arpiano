@@ -1,0 +1,53 @@
+name: Build iOS ARPiano IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & Package unsigned IPA
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode Version
+        run: sudo xcode-select -s /Applications/Xcode_15.4.app
+
+      - name: Build ARPiano App (.app)
+        working-directory: ios_piano
+        run: |
+          xcodebuild build \
+            -project ARPiano.xcodeproj \
+            -scheme ARPiano \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package .app into IPA
+        working-directory: ios_piano
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/ARPiano.app Payload/
+          zip -r -9 ARPiano.ipa Payload
+          ls -lh ARPiano.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARPiano-iOS-IPA
+          path: ios_piano/ARPiano.ipa
+          retention-days: 14
+
+      - name: Upload Release Asset (on Release / Tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ios_piano/ARPiano.ipa

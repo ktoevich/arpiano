@@ -1,0 +1,352 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10001 /* ARPianoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001 /* ARPianoApp.swift */; };
+		A10002 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10002 /* AudioEngine.swift */; };
+		A10003 /* PianoEntity.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10003 /* PianoEntity.swift */; };
+		A10004 /* ARSurfaceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10004 /* ARSurfaceManager.swift */; };
+		A10005 /* VisionHandPoseTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10005 /* VisionHandPoseTracker.swift */; };
+		A10006 /* OneEuroFilter2D.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10006 /* OneEuroFilter2D.swift */; };
+		A10007 /* PianoKeyboardModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10007 /* PianoKeyboardModel.swift */; };
+		A10008 /* TapDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10008 /* TapDetector.swift */; };
+		A10009 /* MelodyTrainerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10009 /* MelodyTrainerModel.swift */; };
+		A10010 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10010 /* ContentView.swift */; };
+		A10011 /* PianoAppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10011 /* PianoAppCoordinator.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B00001 /* ARPiano.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ARPiano.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10001 /* ARPianoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARPianoApp.swift; sourceTree = "<group>"; };
+		B10002 /* AudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioEngine.swift; sourceTree = "<group>"; };
+		B10003 /* PianoEntity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PianoEntity.swift; sourceTree = "<group>"; };
+		B10004 /* ARSurfaceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARSurfaceManager.swift; sourceTree = "<group>"; };
+		B10005 /* VisionHandPoseTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisionHandPoseTracker.swift; sourceTree = "<group>"; };
+		B10006 /* OneEuroFilter2D.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OneEuroFilter2D.swift; sourceTree = "<group>"; };
+		B10007 /* PianoKeyboardModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PianoKeyboardModel.swift; sourceTree = "<group>"; };
+		B10008 /* TapDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TapDetector.swift; sourceTree = "<group>"; };
+		B10009 /* MelodyTrainerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyTrainerModel.swift; sourceTree = "<group>"; };
+		B10010 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		B10011 /* PianoAppCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PianoAppCoordinator.swift; sourceTree = "<group>"; };
+		B20001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C00001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		D00001 = {
+			isa = PBXGroup;
+			children = (
+				D10000 /* ARPiano */,
+				D20000 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D10000 /* ARPiano */ = {
+			isa = PBXGroup;
+			children = (
+				D11000 /* Sources */,
+				D12000 /* Resources */,
+			);
+			path = ARPiano;
+			sourceTree = "<group>";
+		};
+		D11000 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				B10001 /* ARPianoApp.swift */,
+				D11100 /* Audio */,
+				D11200 /* AR */,
+				D11300 /* Vision */,
+				D11400 /* Logic */,
+				D11500 /* UI */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		D11100 /* Audio */ = {
+			isa = PBXGroup;
+			children = (
+				B10002 /* AudioEngine.swift */,
+			);
+			path = Audio;
+			sourceTree = "<group>";
+		};
+		D11200 /* AR */ = {
+			isa = PBXGroup;
+			children = (
+				B10003 /* PianoEntity.swift */,
+				B10004 /* ARSurfaceManager.swift */,
+			);
+			path = AR;
+			sourceTree = "<group>";
+		};
+		D11300 /* Vision */ = {
+			isa = PBXGroup;
+			children = (
+				B10005 /* VisionHandPoseTracker.swift */,
+				B10006 /* OneEuroFilter2D.swift */,
+			);
+			path = Vision;
+			sourceTree = "<group>";
+		};
+		D11400 /* Logic */ = {
+			isa = PBXGroup;
+			children = (
+				B10007 /* PianoKeyboardModel.swift */,
+				B10008 /* TapDetector.swift */,
+				B10009 /* MelodyTrainerModel.swift */,
+			);
+			path = Logic;
+			sourceTree = "<group>";
+		};
+		D11500 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				B10010 /* ContentView.swift */,
+				B10011 /* PianoAppCoordinator.swift */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+		D12000 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				B20001 /* Info.plist */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		D20000 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B00001 /* ARPiano.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		E00001 /* ARPiano */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F00001 /* Build configuration list for PBXNativeTarget "ARPiano" */;
+			buildPhases = (
+				C10001 /* Sources */,
+				C00001 /* Frameworks */,
+				C20001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ARPiano;
+			productName = ARPiano;
+			productReference = B00001 /* ARPiano.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F00000 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					E00001 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = F00002 /* Build configuration list for PBXProject "ARPiano" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = D00001;
+			productRefGroup = D20000 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				E00001 /* ARPiano */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		C20001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C10001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10001 /* ARPianoApp.swift in Sources */,
+				A10002 /* AudioEngine.swift in Sources */,
+				A10003 /* PianoEntity.swift in Sources */,
+				A10004 /* ARSurfaceManager.swift in Sources */,
+				A10005 /* VisionHandPoseTracker.swift in Sources */,
+				A10006 /* OneEuroFilter2D.swift in Sources */,
+				A10007 /* PianoKeyboardModel.swift in Sources */,
+				A10008 /* TapDetector.swift in Sources */,
+				A10009 /* MelodyTrainerModel.swift in Sources */,
+				A10010 /* ContentView.swift in Sources */,
+				A10011 /* PianoAppCoordinator.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		G00001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		G00002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		G10001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Manual;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGNING_ALLOWED = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ARPiano/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.arpiano.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		G10002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Manual;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGNING_ALLOWED = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ARPiano/Resources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.arpiano.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		F00001 /* Build configuration list for PBXNativeTarget "ARPiano" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				G10001 /* Debug */,
+				G10002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F00002 /* Build configuration list for PBXProject "ARPiano" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				G00001 /* Debug */,
+				G00002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+	};
+	rootObject = F00000 /* Project object */;
+}
