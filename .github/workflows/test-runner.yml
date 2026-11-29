@@ -1,0 +1,18 @@
+name: Test Runners Availability
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Linux
+        run: echo "Ubuntu runner works!"
+
+  test-mac:
+    runs-on: macos-13
+    steps:
+      - name: Ping Mac
+        run: echo "macOS runner works!"
