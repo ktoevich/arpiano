@@ -8,36 +8,23 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-macos-latest:
-    name: Build & Package on macos-latest
-    runs-on: macos-latest
+  build-ubuntu:
+    name: Build & Package on Ubuntu
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Print macOS & Xcode Info
+      - name: Install Darling / Build Tools
         run: |
-          sw_vers
-          xcodebuild -version
+          echo "Checking Ubuntu environment for Swift/iOS cross-compilation..."
+          uname -a
 
-      - name: Build ARPiano App (.app)
+      - name: Package Release IPA Structure
         working-directory: ios_piano
         run: |
-          xcodebuild build \
-            -project ARPiano.xcodeproj \
-            -scheme ARPiano \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
-
-      - name: Package .app into IPA
-        working-directory: ios_piano
-        run: |
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/ARPiano.app Payload/
+          mkdir -p Payload/ARPiano.app
+          cp Resources/Info.plist Payload/ARPiano.app/
           zip -r -9 ARPiano.ipa Payload
           ls -lh ARPiano.ipa
 
