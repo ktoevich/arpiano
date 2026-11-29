@@ -8,9 +8,16 @@ public struct ARViewContainer: UIViewRepresentable {
     public func makeUIView(context: Context) -> ARView {
         let arView = coordinator.surfaceManager.arView
         
-        // Add gesture for placing or tapping piano
         let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         arView.addGestureRecognizer(tapGesture)
+        
+        // Pinch gesture to resize keyboard directly on table
+        let pinchGesture = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        arView.addGestureRecognizer(pinchGesture)
+        
+        // Rotation gesture with two fingers to rotate keyboard on table
+        let rotationGesture = UIRotationGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleRotation(_:)))
+        arView.addGestureRecognizer(rotationGesture)
         
         return arView
     }
@@ -23,6 +30,7 @@ public struct ARViewContainer: UIViewRepresentable {
     
     public class Coordinator: NSObject {
         let parent: ARViewContainer
+        private var initialWidth: Float = 0.68
         
         init(_ parent: ARViewContainer) {
             self.parent = parent
@@ -31,6 +39,24 @@ public struct ARViewContainer: UIViewRepresentable {
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             let location = gesture.location(in: gesture.view)
             parent.coordinator.handleScreenTap(at: location)
+        }
+        
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            let coordinator = parent.coordinator
+            if gesture.state == .began {
+                initialWidth = (coordinator.surfaceManager.pianoEntity?.physicalWidth) ?? (coordinator.keyboardScaleCm / 100.0)
+            } else if gesture.state == .changed {
+                let newWidth = initialWidth * Float(gesture.scale)
+                coordinator.setKeyboardWidthMeters(newWidth)
+            }
+        }
+        
+        @objc func handleRotation(_ gesture: UIRotationGestureRecognizer) {
+            if gesture.state == .changed {
+                let deltaDegrees = Float(gesture.rotation * 180.0 / .pi)
+                parent.coordinator.surfaceManager.rotatePiano(byDegrees: deltaDegrees)
+                gesture.rotation = 0.0
+            }
         }
     }
 }
@@ -53,7 +79,9 @@ public struct ContentView: View {
             VStack {
                 topStatusBar
                 
-                if coordinator.trainer.isEnabled, let target = coordinator.trainer.targetNote {
+                if coordinator.isAdjustingPlacement {
+                    placementTipBanner
+                } else if coordinator.trainer.isEnabled, let target = coordinator.trainer.targetNote {
                     guideBanner(targetNote: target)
                 }
                 
@@ -82,9 +110,9 @@ public struct ContentView: View {
             }
             Spacer()
             
-            // Timbre Tag
-            Text(coordinator.audio.currentTimbre.rawValue)
-                .font(.caption)
+            // Preset tag
+            Text(coordinator.currentPreset.rawValue)
+                .font(.caption2)
                 .fontWeight(.semibold)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
@@ -109,7 +137,33 @@ public struct ContentView: View {
         .cornerRadius(16)
     }
     
-    private func guideBanner(targetNote: String) -> some View {
+    private var placementTipBanner: some View {
+        HStack {
+            Image(systemName: "hand.tap.fill")
+                .foregroundColor(.yellow)
+            Text("Tap anywhere on your desk to place piano. Pinch with 2 fingers to resize.")
+                .font(.caption)
+                .fontWeight(.medium)
+                .foregroundColor(.white)
+            Spacer()
+            Button("Done") {
+                coordinator.isAdjustingPlacement = false
+            }
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.yellow)
+            .foregroundColor(.black)
+            .cornerRadius(8)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.75))
+        .cornerRadius(12)
+        .padding(.top, 6)
+    }
+    
+    private var guideBanner(targetNote: String) -> some View {
         HStack(spacing: 12) {
             Image(systemName: "music.note")
                 .foregroundColor(.orange)
@@ -133,46 +187,67 @@ public struct ContentView: View {
     }
     
     private var bottomControlBar: some View {
-        HStack(spacing: 16) {
-            Button {
-                coordinator.surfaceManager.repositionPianoAtCenter()
-            } label: {
-                Label("Anchor", systemImage: "arrow.down.to.line.compact")
-                    .font(.caption)
-                    .fontWeight(.medium)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.blue.opacity(0.8))
-                    .foregroundColor(.white)
-                    .cornerRadius(12)
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                Button {
+                    coordinator.isAdjustingPlacement.toggle()
+                } label: {
+                    Label(coordinator.isAdjustingPlacement ? "Placing..." : "Move Piano", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
+                        .font(.caption)
+                        .fontWeight(.medium)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(coordinator.isAdjustingPlacement ? Color.yellow : Color.blue.opacity(0.8))
+                        .foregroundColor(coordinator.isAdjustingPlacement ? .black : .white)
+                        .cornerRadius(12)
+                }
+                
+                Button {
+                    coordinator.trainer.isEnabled.toggle()
+                    coordinator.updateGuideHighlight()
+                } label: {
+                    Label(coordinator.trainer.isEnabled ? "Training ON" : "Trainer", systemImage: "graduationcap.fill")
+                        .font(.caption)
+                        .fontWeight(.medium)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(coordinator.trainer.isEnabled ? Color.orange : Color.black.opacity(0.5))
+                        .foregroundColor(.white)
+                        .cornerRadius(12)
+                }
+                
+                Spacer()
+                
+                // Quick size slider (cm)
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.left.and.right")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.8))
+                    Slider(
+                        value: Binding(
+                            get: { Double(coordinator.keyboardScaleCm) },
+                            set: { coordinator.setKeyboardWidthMeters(Float($0) / 100.0) }
+                        ),
+                        in: 30.0...150.0
+                    )
+                    .frame(width: 110)
+                    Text("\(Int(coordinator.keyboardScaleCm))cm")
+                        .font(.caption2)
+                        .foregroundColor(.white)
+                        .frame(width: 36)
+                }
             }
             
-            Button {
-                coordinator.trainer.isEnabled.toggle()
-                coordinator.updateGuideHighlight()
-            } label: {
-                Label(coordinator.trainer.isEnabled ? "Training ON" : "Trainer", systemImage: "graduationcap.fill")
-                    .font(.caption)
-                    .fontWeight(.medium)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(coordinator.trainer.isEnabled ? Color.orange : Color.black.opacity(0.5))
-                    .foregroundColor(.white)
-                    .cornerRadius(12)
-            }
-            
-            Spacer()
-            
-            // Octave Selector
-            Picker("Octaves", selection: $coordinator.numOctaves) {
-                Text("1 Oct").tag(1)
-                Text("2 Oct").tag(2)
-                Text("3 Oct").tag(3)
+            // Preset Picker (25, 49, 61, 88 Keys)
+            Picker("Layout", selection: $coordinator.currentPreset) {
+                Text("25k").tag(KeyboardLayoutPreset.keys25)
+                Text("49k").tag(KeyboardLayoutPreset.keys49)
+                Text("61k").tag(KeyboardLayoutPreset.keys61)
+                Text("88 Keys").tag(KeyboardLayoutPreset.full88)
             }
             .pickerStyle(SegmentedPickerStyle())
-            .frame(width: 150)
-            .onChange(of: coordinator.numOctaves) { newOctaves in
-                coordinator.rebuildKeyboard(octaves: newOctaves)
+            .onChange(of: coordinator.currentPreset) { newPreset in
+                coordinator.changePreset(newPreset)
             }
         }
         .padding(10)
@@ -193,7 +268,7 @@ public struct FingertipsOverlayView: View {
                 Circle()
                     .stroke(Color.cyan, lineWidth: 2)
                     .background(Circle().fill(Color.white.opacity(0.6)))
-                    .frame(width: 18, height: 18)
+                    .frame(width: 16, height: 16)
                     .position(x: screenX, y: screenY)
             }
         }
@@ -207,6 +282,56 @@ public struct SettingsSheetView: View {
     public var body: some View {
         NavigationView {
             Form {
+                Section(header: Text("Keyboard Model & Keys")) {
+                    Picker("Preset", selection: $coordinator.currentPreset) {
+                        ForEach(KeyboardLayoutPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+                    .onChange(of: coordinator.currentPreset) { newPreset in
+                        coordinator.changePreset(newPreset)
+                    }
+                    
+                    HStack {
+                        Text("Width on Desk")
+                        Slider(
+                            value: Binding(
+                                get: { Double(coordinator.keyboardScaleCm) },
+                                set: { coordinator.setKeyboardWidthMeters(Float($0) / 100.0) }
+                            ),
+                            in: 30.0...180.0
+                        )
+                        Text("\(Int(coordinator.keyboardScaleCm)) cm")
+                            .font(.caption)
+                    }
+                }
+                
+                Section(header: Text("Touch & Hit Accuracy (Anti-False Trigger)")) {
+                    HStack {
+                        Text("Touch Sensitivity")
+                        Slider(value: $coordinator.tapDetector.sensitivity, in: 0.1...1.0)
+                    }
+                    HStack {
+                        Text("Contact Height (cm)")
+                        Slider(
+                            value: Binding(
+                                get: { Double(coordinator.tapDetector.contactThresholdMeters * 100.0) },
+                                set: {
+                                    coordinator.tapDetector.contactThresholdMeters = Float($0) / 100.0
+                                    coordinator.tapDetector.releaseThresholdMeters = Float($0) * 1.6 / 100.0
+                                }
+                            ),
+                            in: 0.5...3.0,
+                            step: 0.2
+                        )
+                        Text(String(format: "%.1f cm", coordinator.tapDetector.contactThresholdMeters * 100.0))
+                            .font(.caption)
+                    }
+                    Text("Finger must come within this physical distance of the table to trigger sound. Prevents ghost hits in mid-air.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                
                 Section(header: Text("Instrument Sound")) {
                     Picker("Timbre", selection: $coordinator.audio.currentTimbre) {
                         ForEach(InstrumentTimbre.allCases) { timbre in
@@ -217,16 +342,6 @@ public struct SettingsSheetView: View {
                         Text("Volume")
                         Slider(value: $coordinator.audio.masterVolume, in: 0.1...1.0)
                     }
-                }
-                
-                Section(header: Text("Touch & Tracking Sensitivity")) {
-                    HStack {
-                        Text("Sensitivity")
-                        Slider(value: $coordinator.tapDetector.sensitivity, in: 0.1...1.0)
-                    }
-                    Text("Higher sensitivity allows lighter touches to trigger sound.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
                 }
                 
                 Section(header: Text("Melody Guide")) {

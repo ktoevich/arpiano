@@ -6,16 +6,14 @@ import Combine
 /// Manages ARKit plane detection (desk surface) and anchors the 3D Piano.
 public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published public var isSurfaceDetected: Bool = false
-    @Published public var trackingStatus: String = "Detecting table surface..."
+    @Published public var trackingStatus: String = "Point camera at your desk..."
     
     public let arView: ARView
     public private(set) var pianoEntity: PianoEntity?
     public private(set) var tableAnchor: AnchorEntity?
     
-    private var cancellables = Set<AnyCancellable>()
-    
-    public init(arView: ARView = ARView(frame: .zero)) {
-        self.arView = arView
+    public override init() {
+        self.arView = ARView(frame: .zero)
         super.init()
         setupARSession()
     }
@@ -25,7 +23,6 @@ public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelega
         configuration.planeDetection = [.horizontal]
         configuration.environmentTexturing = .automatic
         
-        // Use LiDAR scene reconstruction when available (iPhone Pro / iPad Pro)
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             configuration.sceneReconstruction = .mesh
         }
@@ -34,24 +31,22 @@ public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelega
         arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
     }
     
-    public func attachPiano(model: PianoKeyboardModel) {
+    public func attachPiano(model: PianoKeyboardModel, physicalWidth: Float? = nil) {
+        let currentWidth = physicalWidth ?? pianoEntity?.physicalWidth ?? model.preset.defaultWidth
         pianoEntity?.removeFromParent()
         tableAnchor?.removeFromParent()
         
-        let newPiano = PianoEntity(model: model)
+        let newPiano = PianoEntity(model: model, physicalWidth: currentWidth)
         self.pianoEntity = newPiano
         
-        // Anchor to horizontal plane
         let anchor = AnchorEntity(plane: .horizontal, classification: .table, minimumBounds: [0.3, 0.3])
         anchor.addChild(newPiano)
         arView.scene.addAnchor(anchor)
         self.tableAnchor = anchor
     }
     
-    public func repositionPianoAtCenter() {
-        // Raycast from screen center to horizontal plane
-        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
-        guard let result = arView.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal).first,
+    public func placePianoAtScreenPoint(_ screenPoint: CGPoint) {
+        guard let result = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first,
               let piano = pianoEntity else { return }
         
         tableAnchor?.removeFromParent()
@@ -63,6 +58,17 @@ public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelega
         self.trackingStatus = "Piano anchored on desk"
     }
     
+    public func repositionPianoAtCenter() {
+        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+        placePianoAtScreenPoint(center)
+    }
+    
+    public func rotatePiano(byDegrees deltaDegrees: Float) {
+        guard let anchor = tableAnchor else { return }
+        let radians = deltaDegrees * .pi / 180.0
+        anchor.orientation *= simd_quatf(angle: radians, axis: [0, 1, 0])
+    }
+    
     // MARK: - ARSessionDelegate
     
     public func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
@@ -71,7 +77,7 @@ public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelega
                 DispatchQueue.main.async {
                     if !self.isSurfaceDetected {
                         self.isSurfaceDetected = true
-                        self.trackingStatus = "Surface found! Tap desk to place."
+                        self.trackingStatus = "Surface found! Tap desk to place piano."
                     }
                 }
             }

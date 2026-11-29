@@ -2,25 +2,28 @@ import Foundation
 import RealityKit
 import UIKit
 
-/// Manages 3D visual ModelEntities for piano keys, visual highlighting and key press animation.
+/// Manages 3D visual ModelEntities for piano keys, visual highlighting, scale and key press animation.
 public final class PianoEntity: Entity, HasAnchoring {
     public let model: PianoKeyboardModel
     
     public private(set) var keyEntities: [String: ModelEntity] = [:]
     public private(set) var initialYPositions: [String: Float] = [:]
     
-    // Standard keyboard physical dimensions (meters)
-    public let physicalWidth: Float
-    public let physicalDepth: Float
-    public let whiteKeyHeight: Float = 0.018
-    public let blackKeyHeight: Float = 0.028
+    public var physicalWidth: Float
+    public var physicalDepth: Float
+    public let whiteKeyHeight: Float = 0.016
+    public let blackKeyHeight: Float = 0.026
     
-    public init(model: PianoKeyboardModel, physicalWidth: Float = 0.45) {
+    private let boardContainer = Entity()
+    
+    public init(model: PianoKeyboardModel, physicalWidth: Float? = nil) {
         self.model = model
-        self.physicalWidth = physicalWidth
-        // Standard aspect ratio for piano keys (depth ~ 15cm for 45cm 2-octave board)
-        self.physicalDepth = physicalWidth * 0.35
+        let width = physicalWidth ?? model.preset.defaultWidth
+        self.physicalWidth = width
+        // Proportional key depth: ~14cm depth for 25-key, ~16cm for 88-key
+        self.physicalDepth = min(0.20, max(0.12, width * (model.preset == .full88 ? 0.16 : 0.32)))
         super.init()
+        addChild(boardContainer)
         build3DKeyboard()
     }
     
@@ -28,10 +31,18 @@ public final class PianoEntity: Entity, HasAnchoring {
         fatalError("Use init(model:physicalWidth:) instead")
     }
     
-    private func build3DKeyboard() {
-        let boardEntity = Entity()
-        boardEntity.name = "PianoKeysContainer"
+    public func updateScale(newWidth: Float) {
+        self.physicalWidth = max(0.25, min(2.0, newWidth))
+        self.physicalDepth = min(0.20, max(0.12, physicalWidth * (model.preset == .full88 ? 0.16 : 0.32)))
         
+        // Clear previous entities and rebuild
+        boardContainer.children.removeAll()
+        keyEntities.removeAll()
+        initialYPositions.removeAll()
+        build3DKeyboard()
+    }
+    
+    private func build3DKeyboard() {
         let whiteMaterial = SimpleMaterial(color: UIColor(white: 0.96, alpha: 0.95), roughness: 0.2, isMetallic: false)
         let blackMaterial = SimpleMaterial(color: UIColor(white: 0.12, alpha: 0.98), roughness: 0.3, isMetallic: false)
         
@@ -42,7 +53,6 @@ public final class PianoEntity: Entity, HasAnchoring {
             let mesh = MeshResource.generateBox(width: keyW * 0.96, height: whiteKeyHeight, depth: keyD, cornerRadius: 0.002)
             let keyEntity = ModelEntity(mesh: mesh, materials: [whiteMaterial])
             
-            // Position centered in key slot
             let localX = (key.centerU - 0.5) * physicalWidth
             let localZ = (key.centerV - 0.5) * physicalDepth
             let localY = whiteKeyHeight * 0.5
@@ -50,7 +60,7 @@ public final class PianoEntity: Entity, HasAnchoring {
             keyEntity.position = SIMD3<Float>(localX, localY, localZ)
             keyEntity.name = key.name
             
-            boardEntity.addChild(keyEntity)
+            boardContainer.addChild(keyEntity)
             keyEntities[key.name] = keyEntity
             initialYPositions[key.name] = localY
         }
@@ -63,14 +73,13 @@ public final class PianoEntity: Entity, HasAnchoring {
             let keyEntity = ModelEntity(mesh: mesh, materials: [blackMaterial])
             
             let localX = (key.centerU - 0.5) * physicalWidth
-            // Black keys are located at the back half of the keyboard
             let localZ = (key.centerV - 0.5) * physicalDepth
             let localY = blackKeyHeight * 0.5 + 0.002
             
             keyEntity.position = SIMD3<Float>(localX, localY, localZ)
             keyEntity.name = key.name
             
-            boardEntity.addChild(keyEntity)
+            boardContainer.addChild(keyEntity)
             keyEntities[key.name] = keyEntity
             initialYPositions[key.name] = localY
         }
@@ -80,12 +89,9 @@ public final class PianoEntity: Entity, HasAnchoring {
         let baseMaterial = SimpleMaterial(color: UIColor(red: 0.15, green: 0.16, blue: 0.18, alpha: 1.0), roughness: 0.5, isMetallic: false)
         let baseEntity = ModelEntity(mesh: baseMesh, materials: [baseMaterial])
         baseEntity.position = SIMD3<Float>(0, 0.004, 0)
-        boardEntity.addChild(baseEntity)
-        
-        addChild(boardEntity)
+        boardContainer.addChild(baseEntity)
     }
     
-    /// Visual and physical depression feedback when key is pressed
     public func setKeyPressed(_ noteName: String, isPressed: Bool) {
         guard let entity = keyEntities[noteName],
               let initialY = initialYPositions[noteName] else { return }
@@ -93,19 +99,16 @@ public final class PianoEntity: Entity, HasAnchoring {
         let isBlack = model.keysByName[noteName]?.isBlack ?? false
         
         if isPressed {
-            // Press down by ~4mm
             entity.position.y = initialY - 0.004
             let activeColor = isBlack ? UIColor.systemCyan : UIColor.systemGreen
             entity.model?.materials = [SimpleMaterial(color: activeColor, roughness: 0.1, isMetallic: false)]
         } else {
-            // Return to resting position
             entity.position.y = initialY
             let defaultColor = isBlack ? UIColor(white: 0.12, alpha: 0.98) : UIColor(white: 0.96, alpha: 0.95)
             entity.model?.materials = [SimpleMaterial(color: defaultColor, roughness: 0.25, isMetallic: false)]
         }
     }
     
-    /// Highlight key for melody guide mode
     public func highlightGuideKey(_ noteName: String?) {
         for (name, entity) in keyEntities {
             let isBlack = model.keysByName[name]?.isBlack ?? false
