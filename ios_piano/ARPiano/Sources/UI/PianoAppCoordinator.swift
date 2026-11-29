@@ -12,10 +12,10 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
     public let audio = AudioEngine()
     public let surfaceManager = ARSurfaceManager()
     public let handTracker = VisionHandPoseTracker()
-    public let trainer = MelodyTrainerModel()
+    public var trainer = MelodyTrainerModel()
     
-    public private(set) var keyboardModel: PianoKeyboardModel
-    public private(set) var tapDetector: TapDetector
+    public var keyboardModel: PianoKeyboardModel
+    public var tapDetector: TapDetector
     
     private var isProcessingFrame = false
     private let processingQueue = DispatchQueue(label: "com.arpiano.visionQueue", qos: .userInteractive)
