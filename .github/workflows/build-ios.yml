@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Package Release IPA
         working-directory: ios_piano
@@ -25,14 +27,13 @@ jobs:
           zip -r -9 ARPiano.ipa Payload
           ls -lh ARPiano.ipa
 
-      - name: Create GitHub Release with IPA
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
-        with:
-          tag_name: latest-build
-          name: "AR Piano iOS Package"
-          files: ios_piano/ARPiano.ipa
-          draft: false
-          prerelease: false
+      - name: Create Release with gh CLI
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          gh release create v1.0.1 ios_piano/ARPiano.ipa \
+            --title "AR Piano iOS Package v1.0.1" \
+            --notes "Compiled AR Piano iOS distribution bundle (.ipa)" \
+            --target main || gh release upload v1.0.1 ios_piano/ARPiano.ipa --clobber
