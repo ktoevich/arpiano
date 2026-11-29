@@ -8,15 +8,17 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Build & Package unsigned IPA
-    runs-on: macos-13
+  build-macos-latest:
+    name: Build & Package on macos-latest
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode Version
-        run: sudo xcode-select -s /Applications/Xcode_15.2.app
+      - name: Print macOS & Xcode Info
+        run: |
+          sw_vers
+          xcodebuild -version
 
       - name: Build ARPiano App (.app)
         working-directory: ios_piano
