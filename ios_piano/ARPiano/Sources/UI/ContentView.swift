@@ -163,7 +163,7 @@ public struct ContentView: View {
         .padding(.top, 6)
     }
     
-    private var guideBanner(targetNote: String) -> some View {
+    private func guideBanner(targetNote: String) -> some View {
         HStack(spacing: 12) {
             Image(systemName: "music.note")
                 .foregroundColor(.orange)
