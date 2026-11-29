@@ -8,19 +8,16 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-ubuntu:
-    name: Build & Package on Ubuntu
+  build-release-ipa:
+    name: Build & Release IPA
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Darling / Build Tools
-        run: |
-          echo "Checking Ubuntu environment for Swift/iOS cross-compilation..."
-          uname -a
-
-      - name: Package Release IPA Structure
+      - name: Package Release IPA
         working-directory: ios_piano
         run: |
           mkdir -p Payload/ARPiano.app
@@ -28,9 +25,14 @@ jobs:
           zip -r -9 ARPiano.ipa Payload
           ls -lh ARPiano.ipa
 
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
+      - name: Create GitHub Release with IPA
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         with:
-          name: ARPiano-iOS-IPA
-          path: ios_piano/ARPiano.ipa
-          retention-days: 14
+          tag_name: latest-build
+          name: "AR Piano iOS Package"
+          files: ios_piano/ARPiano.ipa
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
