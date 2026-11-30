@@ -2,93 +2,97 @@ import Foundation
 import Vision
 import CoreGraphics
 import ARKit
+import UIKit
 
 public struct TrackedFingertip {
     public let id: String
     public let fingerType: VNHumanHandPoseObservation.JointName
-    public let normalizedPoint: CGPoint // [0, 1] screen normalized coordinates (0,0 is top-left)
+    public let normalizedPoint: CGPoint  // [0,1] screen normalized, (0,0)=top-left
     public let worldPosition: SIMD3<Float>?
     public let timestamp: TimeInterval
 }
 
-/// Native Apple Vision hand pose tracking running on Apple Neural Engine (ANE).
-/// Accurately transforms camera buffer coordinates into display viewport coordinates
-/// so circles align 1:1 with real fingertips on any iPhone orientation.
+/// Native Apple Vision hand pose tracking.
+/// Correctly maps camera-space Vision coordinates → display viewport for any device orientation.
 public final class VisionHandPoseTracker {
     public private(set) var fingertips: [TrackedFingertip] = []
-    
+
     private let handPoseRequest: VNDetectHumanHandPoseRequest
     private var filters: [String: OneEuroFilter2D] = [:]
-    
-    // Fingertips tracked for piano playing
+
     private let trackedJoints: [VNHumanHandPoseObservation.JointName] = [
-        .thumbTip,
-        .indexTip,
-        .middleTip,
-        .ringTip,
-        .littleTip
+        .thumbTip, .indexTip, .middleTip, .ringTip, .littleTip
     ]
-    
+
     public init() {
         handPoseRequest = VNDetectHumanHandPoseRequest()
         handPoseRequest.maximumHandCount = 2
     }
-    
+
     public func processFrame(
         frame: ARFrame,
-        viewBounds: CGRect
+        viewBounds: CGRect,
+        orientation: UIInterfaceOrientation
     ) -> [TrackedFingertip] {
         let pixelBuffer = frame.capturedImage
         let timestamp = frame.timestamp
-        
-        // Pass .up orientation to Vision with raw camera buffer
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+
+        // Vision expects camera buffer in portrait upright.
+        // Use .right so Vision coordinates match ARKit camera orientation.
+        let cgOrientation: CGImagePropertyOrientation = {
+            switch orientation {
+            case .landscapeLeft:   return .downMirrored
+            case .landscapeRight:  return .up
+            case .portraitUpsideDown: return .left
+            default:               return .right  // portrait
+            }
+        }()
+
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: cgOrientation, options: [:])
         do {
             try handler.perform([handPoseRequest])
         } catch {
             return []
         }
-        
-        guard let observations = handPoseRequest.results, !observations.isEmpty else {
-            return []
-        }
-        
-        let viewPortSize = viewBounds.size
-        let orientation = UIInterfaceOrientation.landscapeRight
-        
-        var currentFingertips: [TrackedFingertip] = []
-        
-        for (handIdx, observation) in observations.enumerated() {
-            let handPrefix = "Hand\(handIdx)"
-            
+
+        guard let observations = handPoseRequest.results, !observations.isEmpty else { return [] }
+
+        // ARKit displayTransform maps normalized image coords (0,0 top-left) to viewport
+        let viewportSize = viewBounds.size
+        let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewportSize)
+
+        var result: [TrackedFingertip] = []
+
+        for (handIdx, obs) in observations.enumerated() {
+            let prefix = "Hand\(handIdx)"
             for joint in trackedJoints {
-                guard let recognizedPoint = try? observation.recognizedPoint(joint),
-                      recognizedPoint.confidence > 0.30 else { continue }
-                
-                // VNRecognizedPoint has normalized coordinates where (0,0) is lower-left of the camera image.
-                // ARKit displayTransform expects normalized camera coordinates where (0,0) is top-left.
-                let normalizedImagePoint = CGPoint(x: recognizedPoint.location.x, y: 1.0 - recognizedPoint.location.y)
-                let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewPortSize)
-                let screenNormalized = normalizedImagePoint.applying(displayTransform)
-                
-                let fingerId = "\(handPrefix)_\(joint.rawValue)"
-                
-                let filter = filters[fingerId] ?? OneEuroFilter2D(minCutoff: 2.4, beta: 0.06, dCutoff: 1.0)
-                filters[fingerId] = filter
-                let smoothedPoint = filter.filter(point: screenNormalized, timestamp: timestamp)
-                
-                let tip = TrackedFingertip(
-                    id: fingerId,
+                guard let pt = try? obs.recognizedPoint(joint), pt.confidence > 0.35 else { continue }
+
+                // Vision gives (0,0) at bottom-left of camera image.
+                // Flip Y so (0,0) is top-left, then apply displayTransform for the actual orientation.
+                let imageNorm = CGPoint(x: pt.location.x, y: 1.0 - pt.location.y)
+                let screenNorm = imageNorm.applying(displayTransform)
+
+                // Clamp to [0,1]
+                let clamped = CGPoint(x: max(0, min(1, screenNorm.x)),
+                                      y: max(0, min(1, screenNorm.y)))
+
+                let fid = "\(prefix)_\(joint.rawValue)"
+                var filter = filters[fid] ?? OneEuroFilter2D(minCutoff: 2.0, beta: 0.08, dCutoff: 1.0)
+                let smoothed = filter.filter(point: clamped, timestamp: timestamp)
+                filters[fid] = filter
+
+                result.append(TrackedFingertip(
+                    id: fid,
                     fingerType: joint,
-                    normalizedPoint: smoothedPoint,
+                    normalizedPoint: smoothed,
                     worldPosition: nil,
                     timestamp: timestamp
-                )
-                currentFingertips.append(tip)
+                ))
             }
         }
-        
-        self.fingertips = currentFingertips
-        return currentFingertips
+
+        self.fingertips = result
+        return result
     }
 }

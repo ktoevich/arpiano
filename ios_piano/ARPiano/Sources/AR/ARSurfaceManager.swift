@@ -6,163 +6,226 @@ import Combine
 /// Manages ARKit plane detection (desk surface), LiDAR raycasting, and anchors the 3D Piano.
 public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published public var isSurfaceDetected: Bool = false
-    @Published public var trackingStatus: String = "Tap desk to place piano"
-    
+    @Published public var trackingStatus: String = "Move camera over your desk…"
+
     public let arView: ARView
     public private(set) var pianoEntity: PianoEntity?
     public private(set) var tableAnchor: AnchorEntity?
-    
+
+    // Best detected horizontal plane so far (world transform)
+    private var bestPlaneTransform: simd_float4x4?
+
     public override init() {
         self.arView = ARView(frame: .zero)
         super.init()
         setupARSession()
     }
-    
+
     public func setupARSession() {
-        let configuration = ARWorldTrackingConfiguration()
-        configuration.planeDetection = [.horizontal]
-        configuration.environmentTexturing = .automatic
-        
-        // 1. Enable LiDAR Scene Reconstruction (Mesh + Depth) for iPhone Pro / iPad Pro
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal]
+        config.environmentTexturing = .automatic
+
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-            configuration.sceneReconstruction = .mesh
+            config.sceneReconstruction = .mesh
         }
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-            configuration.frameSemantics.insert(.sceneDepth)
+            config.frameSemantics.insert(.sceneDepth)
         }
-        
-        arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+
+        arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        arView.session.delegate = self
     }
-    
+
+    // MARK: - Attach / Build Piano
+
     public func attachPiano(model: PianoKeyboardModel, physicalWidth: Float? = nil) {
-        let currentWidth = physicalWidth ?? pianoEntity?.physicalWidth ?? model.preset.defaultWidth
+        let w = physicalWidth ?? pianoEntity?.physicalWidth ?? model.preset.defaultWidth
         pianoEntity?.removeFromParent()
         tableAnchor?.removeFromParent()
-        
-        let newPiano = PianoEntity(model: model, physicalWidth: currentWidth)
-        self.pianoEntity = newPiano
-        
-        // Spawn keyboard anchored to horizontal plane (table/desk)
-        let anchor = AnchorEntity(.plane(.horizontal, classification: .any, minimumBounds: [0.2, 0.2]))
-        anchor.addChild(newPiano)
+
+        let piano = PianoEntity(model: model, physicalWidth: w)
+        self.pianoEntity = piano
+
+        // Start with a world anchor 60cm in front of camera so user sees piano immediately
+        let startTransform = cameraForwardTransform(distance: 0.60, downOffset: 0.20)
+        let anchor = AnchorEntity(world: startTransform)
+        anchor.addChild(piano)
         arView.scene.addAnchor(anchor)
         self.tableAnchor = anchor
-        self.trackingStatus = "Aim camera at desk or tap desk to anchor"
+        self.trackingStatus = "Piano ready – tap the desk to anchor it"
     }
-    
-    /// Positions the piano at the specified screen point using LiDAR mesh raycast, plane raycast, or camera unprojection.
+
+    // MARK: - Placement
+
+    /// Place piano at the tapped screen point using best available method.
     public func placePianoAtScreenPoint(_ screenPoint: CGPoint) {
         guard let piano = pianoEntity else { return }
-        
-        // 1. Direct raycast using ARKit: existing plane geometry, estimated plane, or infinite plane
-        let raycastQueryTypes: [ARRaycastQuery.Target] = [
-            .existingPlaneGeometry,
-            .estimatedPlane,
-            .existingPlaneInfinite
-        ]
-        
-        for targetType in raycastQueryTypes {
-            if let result = arView.raycast(from: screenPoint, allowing: targetType, alignment: .horizontal).first {
-                applyTransform(result.worldTransform, to: piano)
-                self.isSurfaceDetected = true
-                self.trackingStatus = "Piano anchored to desk"
+
+        // 1. Raycast against existing detected plane geometry (most accurate)
+        if let hit = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .horizontal).first {
+            snapPiano(piano, to: hit.worldTransform)
+            trackingStatus = "Piano anchored to desk ✓"
+            isSurfaceDetected = true
+            return
+        }
+
+        // 2. Estimated plane
+        if let hit = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first {
+            snapPiano(piano, to: hit.worldTransform)
+            trackingStatus = "Piano placed (estimated surface)"
+            isSurfaceDetected = true
+            return
+        }
+
+        // 3. If we already have a known table anchor, project onto its plane
+        if let anchor = tableAnchor {
+            let planeTransform = anchor.transformMatrix(relativeTo: nil)
+            if let hit = arView.unproject(screenPoint, ontoPlane: planeTransform) {
+                var t = planeTransform
+                t.columns.3 = simd_float4(hit.x, hit.y, hit.z, 1)
+                snapPiano(piano, to: t)
+                trackingStatus = "Piano moved on desk"
                 return
             }
         }
-        
-        // 2. Direct ARKit unproject onto current desk plane
-        if let currentAnchor = tableAnchor {
-            let deskTransform = currentAnchor.transformMatrix(relativeTo: nil)
-            if let hitWorldPos = arView.unproject(screenPoint, ontoPlane: deskTransform) {
-                var newTransform = deskTransform
-                newTransform.columns.3.x = hitWorldPos.x
-                newTransform.columns.3.y = hitWorldPos.y
-                newTransform.columns.3.z = hitWorldPos.z
-                applyTransform(newTransform, to: piano)
-                self.trackingStatus = "Piano moved on table"
+
+        // 4. Use bestPlaneTransform we stored from ARPlaneAnchor callbacks
+        if let planeT = bestPlaneTransform {
+            if let hit = arView.unproject(screenPoint, ontoPlane: planeT) {
+                var t = planeT
+                t.columns.3 = simd_float4(hit.x, hit.y, hit.z, 1)
+                snapPiano(piano, to: t)
+                trackingStatus = "Piano placed on detected surface"
+                isSurfaceDetected = true
                 return
             }
         }
-        
-        // 3. LiDAR Depth map sampling if available (iPhone Pro)
-        if let frame = arView.session.currentFrame,
-           let depthData = frame.sceneDepth ?? frame.smoothedSceneDepth {
-            let depthMap = depthData.depthMap
-            let depthWidth = CVPixelBufferGetWidth(depthMap)
-            let depthHeight = CVPixelBufferGetHeight(depthMap)
-            
-            // Map screen point to depth buffer coordinate
-            let normX = max(0.0, min(1.0, screenPoint.x / arView.bounds.width))
-            let normY = max(0.0, min(1.0, screenPoint.y / arView.bounds.height))
-            let pixelX = Int(normX * CGFloat(depthWidth))
-            let pixelY = Int(normY * CGFloat(depthHeight))
-            
-            CVPixelBufferLockBaseAddress(depthMap, .readOnly)
-            if let base = CVPixelBufferGetBaseAddress(depthMap) {
-                let bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
-                let row = base.advanced(by: pixelY * bytesPerRow)
-                let distance = row.assumingMemoryBound(to: Float32.self)[pixelX]
-                CVPixelBufferUnlockBaseAddress(depthMap, .readOnly)
-                
-                if distance > 0.15 && distance < 3.0 {
-                    // Project distance forward from camera transform
-                    let cameraTransform = frame.camera.transform
-                    var translation = matrix_identity_float4x4
-                    translation.columns.3.z = -distance
-                    let worldPos = matrix_multiply(cameraTransform, translation)
-                    applyTransform(worldPos, to: piano)
-                    self.isSurfaceDetected = true
-                    self.trackingStatus = "Anchored with LiDAR (\(String(format: "%.2fm", distance)))"
-                    return
-                }
-            } else {
-                CVPixelBufferUnlockBaseAddress(depthMap, .readOnly)
-            }
+
+        // 5. LiDAR depth fallback
+        if let worldPos = lidarWorldPosition(for: screenPoint) {
+            let t = flatHorizontalTransform(at: worldPos)
+            snapPiano(piano, to: t)
+            trackingStatus = "Piano placed via LiDAR depth"
+            isSurfaceDetected = true
+            return
         }
-        
-        // 4. Fallback: Ray from camera forward (~50cm ahead, slightly down)
-        if let cameraTransform = arView.session.currentFrame?.camera.transform {
-            var translation = matrix_identity_float4x4
-            translation.columns.3.z = -0.50
-            translation.columns.3.y = -0.15
-            let worldMatrix = matrix_multiply(cameraTransform, translation)
-            applyTransform(worldMatrix, to: piano)
-            self.trackingStatus = "Piano placed in front"
-        }
+
+        // 6. Last resort: place 60cm in front of camera at table height
+        let t = cameraForwardTransform(distance: 0.60, downOffset: 0.20)
+        snapPiano(piano, to: t)
+        trackingStatus = "Piano placed in front (scan your desk!)"
     }
-    
-    private func applyTransform(_ transform: simd_float4x4, to piano: PianoEntity) {
-        tableAnchor?.removeFromParent()
-        
-        // Ensure the piano lies horizontally on the desk surface (facing upward: Y is up [0, 1, 0])
-        var flatTransform = transform
-        flatTransform.columns.1 = simd_float4(0, 1, 0, 0) // Normal points vertically UP
-        flatTransform.columns.0 = normalize(simd_float4(flatTransform.columns.0.x, 0, flatTransform.columns.0.z, 0)) // Horizontal X
-        flatTransform.columns.2 = simd_float4(simd_cross(simd_float3(flatTransform.columns.0.x, flatTransform.columns.0.y, flatTransform.columns.0.z), simd_float3(0, 1, 0)), 0) // Z = X cross Y
-        
-        let newAnchor = AnchorEntity(world: flatTransform)
-        newAnchor.addChild(piano)
-        arView.scene.addAnchor(newAnchor)
-        self.tableAnchor = newAnchor
-    }
-    
+
     public func repositionPianoAtCenter() {
         let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
         placePianoAtScreenPoint(center)
     }
-    
-    public func rotatePiano(byDegrees deltaDegrees: Float) {
-        guard let anchor = tableAnchor else { return }
-        let radians = deltaDegrees * .pi / 180.0
-        anchor.orientation *= simd_quatf(angle: radians, axis: [0, 1, 0])
+
+    // MARK: - Rotation / Scale
+
+    public func rotatePiano(byRadians delta: Float) {
+        tableAnchor?.orientation *= simd_quatf(angle: delta, axis: [0, 1, 0])
     }
-    
-    public func handlePlaneDetected(at transform: simd_float4x4) {
-        // If not anchored to table yet, gently snap
-        if !isSurfaceDetected, let piano = pianoEntity {
-            applyTransform(transform, to: piano)
-            self.isSurfaceDetected = true
-            self.trackingStatus = "Snapped to detected table"
+
+    // MARK: - ARSessionDelegate
+
+    public func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        for anchor in anchors.compactMap({ $0 as? ARPlaneAnchor }) where anchor.alignment == .horizontal {
+            updateBestPlane(anchor)
+            // Auto-snap piano on first horizontal plane detection
+            if !isSurfaceDetected {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if !self.isSurfaceDetected, let piano = self.pianoEntity {
+                        self.snapPiano(piano, to: anchor.transform)
+                        self.isSurfaceDetected = true
+                        self.trackingStatus = "Piano anchored to desk ✓"
+                    }
+                }
+            }
         }
+    }
+
+    public func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        for anchor in anchors.compactMap({ $0 as? ARPlaneAnchor }) where anchor.alignment == .horizontal {
+            updateBestPlane(anchor)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func updateBestPlane(_ anchor: ARPlaneAnchor) {
+        // Prefer larger planes (more confident surface)
+        let extent = anchor.planeExtent
+        let area = extent.width * extent.height
+        if let prev = bestPlaneTransform {
+            let _ = prev // keep existing if bigger
+        }
+        // Always update — latest is most accurate
+        bestPlaneTransform = anchor.transform
+    }
+
+    private func snapPiano(_ piano: PianoEntity, to worldTransform: simd_float4x4) {
+        tableAnchor?.removeFromParent()
+
+        // Force-horizontal: Y axis up, X/Z lie on the desk plane
+        var flat = worldTransform
+        flat.columns.1 = simd_float4(0, 1, 0, 0)
+        let xRaw = simd_float3(worldTransform.columns.0.x, 0, worldTransform.columns.0.z)
+        let xLen = simd_length(xRaw)
+        flat.columns.0 = xLen > 1e-5
+            ? simd_float4(xRaw / xLen, 0)
+            : simd_float4(1, 0, 0, 0)
+        let xAxis = simd_float3(flat.columns.0.x, flat.columns.0.y, flat.columns.0.z)
+        let zAxis = simd_cross(simd_float3(0, 1, 0), xAxis)
+        flat.columns.2 = simd_float4(zAxis.x, zAxis.y, zAxis.z, 0)
+
+        let newAnchor = AnchorEntity(world: flat)
+        newAnchor.addChild(piano)
+        arView.scene.addAnchor(newAnchor)
+        self.tableAnchor = newAnchor
+    }
+
+    private func cameraForwardTransform(distance: Float, downOffset: Float) -> simd_float4x4 {
+        guard let frame = arView.session.currentFrame else { return matrix_identity_float4x4 }
+        var t = matrix_identity_float4x4
+        t.columns.3.z = -distance
+        t.columns.3.y = -downOffset
+        let world = matrix_multiply(frame.camera.transform, t)
+        return flatHorizontalTransform(at: simd_float3(world.columns.3.x, world.columns.3.y, world.columns.3.z))
+    }
+
+    private func flatHorizontalTransform(at position: SIMD3<Float>) -> simd_float4x4 {
+        var t = matrix_identity_float4x4
+        t.columns.3 = simd_float4(position.x, position.y, position.z, 1)
+        return t
+    }
+
+    private func lidarWorldPosition(for screenPoint: CGPoint) -> SIMD3<Float>? {
+        guard let frame = arView.session.currentFrame,
+              let depthData = frame.sceneDepth ?? frame.smoothedSceneDepth else { return nil }
+
+        let depthMap = depthData.depthMap
+        let dW = CVPixelBufferGetWidth(depthMap)
+        let dH = CVPixelBufferGetHeight(depthMap)
+
+        let nx = max(0, min(1, screenPoint.x / arView.bounds.width))
+        let ny = max(0, min(1, screenPoint.y / arView.bounds.height))
+        let px = Int(nx * CGFloat(dW))
+        let py = Int(ny * CGFloat(dH))
+
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+        let bpr = CVPixelBufferGetBytesPerRow(depthMap)
+        let dist = base.advanced(by: py * bpr).assumingMemoryBound(to: Float32.self)[px]
+        guard dist > 0.1 && dist < 3.5 else { return nil }
+
+        var t = matrix_identity_float4x4
+        t.columns.3.z = -dist
+        let world = matrix_multiply(frame.camera.transform, t)
+        return simd_float3(world.columns.3.x, world.columns.3.y, world.columns.3.z)
     }
 }
