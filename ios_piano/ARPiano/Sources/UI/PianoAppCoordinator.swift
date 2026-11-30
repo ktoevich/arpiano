@@ -56,27 +56,58 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
             return
         }
         
-        // Direct tap on 3D piano keys as preview / touch fallback
         guard let piano = surfaceManager.pianoEntity else {
             surfaceManager.repositionPianoAtCenter()
             return
         }
         
-        if let hitEntity = surfaceManager.arView.entity(at: point) as? ModelEntity,
-           let noteName = hitEntity.name as String?,
-           let key = keyboardModel.keysByName[noteName] {
-            audio.noteOn(midiNote: key.midiNote, frequency: key.frequency, velocity: 0.85)
-            piano.setKeyPressed(noteName, isPressed: true)
-            _ = trainer.onNotePlayed(noteName)
-            updateGuideHighlight()
-            
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                self.audio.noteOff(midiNote: key.midiNote)
-                piano.setKeyPressed(noteName, isPressed: false)
+        // 1. Direct hit-test against virtual 3D piano keys (with CollisionComponent)
+        let hitResults = surfaceManager.arView.hitTest(point, query: .nearest, mask: .all)
+        if let firstHit = hitResults.first {
+            let hitEntity = firstHit.entity
+            let noteName = hitEntity.name
+            if let key = keyboardModel.keysByName[noteName] {
+                triggerKeyPlay(key: key, piano: piano)
+                return
             }
-        } else {
-            // Tap outside keys moves / re-anchors piano to tapped desk point
-            surfaceManager.placePianoAtScreenPoint(point)
+        }
+        
+        // 2. Direct check on arView.entity(at:) fallback
+        if let hitEntity = surfaceManager.arView.entity(at: point) as? ModelEntity,
+           let key = keyboardModel.keysByName[hitEntity.name] {
+            triggerKeyPlay(key: key, piano: piano)
+            return
+        }
+        
+        // 3. Mathematical projected hit-test on keyboard plane:
+        // Converts screen tap point into keyboard local space [0, 1] (u, v)
+        if let anchor = surfaceManager.tableAnchor {
+            let deskTransform = anchor.transformMatrix(relativeTo: nil)
+            if let hitWorldPos = surfaceManager.arView.unproject(point, ontoPlane: deskTransform) {
+                let localPos = piano.convert(position: hitWorldPos, from: nil)
+                let u = (localPos.x / piano.physicalWidth) + 0.5
+                let v = (localPos.z / piano.physicalDepth) + 0.5
+                
+                if let key = keyboardModel.keyAt(u: u, v: v) {
+                    triggerKeyPlay(key: key, piano: piano)
+                    return
+                }
+            }
+        }
+        
+        // 4. Tap outside keys moves / re-anchors piano to tapped desk point
+        surfaceManager.placePianoAtScreenPoint(point)
+    }
+    
+    private func triggerKeyPlay(key: PianoKey, piano: PianoEntity) {
+        audio.noteOn(midiNote: key.midiNote, frequency: key.frequency, velocity: 0.85)
+        piano.setKeyPressed(key.name, isPressed: true)
+        _ = trainer.onNotePlayed(key.name)
+        updateGuideHighlight()
+        
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            self.audio.noteOff(midiNote: key.midiNote)
+            piano.setKeyPressed(key.name, isPressed: false)
         }
     }
     
@@ -169,12 +200,13 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
             // 1. Raycast using LiDAR mesh, physical plane, or unprojection
             var targetWorldPos: SIMD3<Float>?
             
-            if let rayHit = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .horizontal).first {
-                targetWorldPos = SIMD3<Float>(rayHit.worldTransform.columns.3.x, rayHit.worldTransform.columns.3.y, rayHit.worldTransform.columns.3.z)
+            // Project screen point onto desk plane
+            if let unprojected = arView.unproject(screenPoint, ontoPlane: deskWorldTransform) {
+                targetWorldPos = unprojected
             } else if let rayHit = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first {
                 targetWorldPos = SIMD3<Float>(rayHit.worldTransform.columns.3.x, rayHit.worldTransform.columns.3.y, rayHit.worldTransform.columns.3.z)
-            } else if let unprojected = arView.unproject(screenPoint, ontoPlane: deskWorldTransform) {
-                targetWorldPos = unprojected
+            } else if let rayHit = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .horizontal).first {
+                targetWorldPos = SIMD3<Float>(rayHit.worldTransform.columns.3.x, rayHit.worldTransform.columns.3.y, rayHit.worldTransform.columns.3.z)
             }
             
             if let worldPos = targetWorldPos {

@@ -42,12 +42,12 @@ public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelega
         let newPiano = PianoEntity(model: model, physicalWidth: currentWidth)
         self.pianoEntity = newPiano
         
-        // Initial spawn in front of camera (~50cm forward, slightly below horizon)
-        let anchor = AnchorEntity(world: SIMD3<Float>(0.0, -0.15, -0.50))
+        // Spawn keyboard anchored to horizontal plane (table/desk)
+        let anchor = AnchorEntity(.plane(.horizontal, classification: .any, minimumBounds: [0.2, 0.2]))
         anchor.addChild(newPiano)
         arView.scene.addAnchor(anchor)
         self.tableAnchor = anchor
-        self.trackingStatus = "Tap table to anchor"
+        self.trackingStatus = "Aim camera at desk or tap desk to anchor"
     }
     
     /// Positions the piano at the specified screen point using LiDAR mesh raycast, plane raycast, or camera unprojection.
@@ -133,7 +133,14 @@ public final class ARSurfaceManager: NSObject, ObservableObject, ARSessionDelega
     
     private func applyTransform(_ transform: simd_float4x4, to piano: PianoEntity) {
         tableAnchor?.removeFromParent()
-        let newAnchor = AnchorEntity(world: transform)
+        
+        // Ensure the piano lies horizontally on the desk surface (facing upward: Y is up [0, 1, 0])
+        var flatTransform = transform
+        flatTransform.columns.1 = simd_float4(0, 1, 0, 0) // Normal points vertically UP
+        flatTransform.columns.0 = normalize(simd_float4(flatTransform.columns.0.x, 0, flatTransform.columns.0.z, 0)) // Horizontal X
+        flatTransform.columns.2 = simd_float4(simd_cross(simd_float3(flatTransform.columns.0.x, flatTransform.columns.0.y, flatTransform.columns.0.z), simd_float3(0, 1, 0)), 0) // Z = X cross Y
+        
+        let newAnchor = AnchorEntity(world: flatTransform)
         newAnchor.addChild(piano)
         arView.scene.addAnchor(newAnchor)
         self.tableAnchor = newAnchor

@@ -53,6 +53,9 @@ public final class PianoEntity: Entity, HasAnchoring {
             let mesh = MeshResource.generateBox(width: keyW * 0.96, height: whiteKeyHeight, depth: keyD, cornerRadius: 0.002)
             let keyEntity = ModelEntity(mesh: mesh, materials: [whiteMaterial])
             
+            // Add CollisionComponent with box shape so arView.entity(at:) and hitTest detect touches!
+            keyEntity.components.set(CollisionComponent(shapes: [.generateBox(width: keyW * 0.96, height: whiteKeyHeight * 2.0, depth: keyD)]))
+            
             let localX = (key.centerU - 0.5) * physicalWidth
             let localZ = (key.centerV - 0.5) * physicalDepth
             let localY = whiteKeyHeight * 0.5
@@ -71,6 +74,9 @@ public final class PianoEntity: Entity, HasAnchoring {
             let keyD = (key.v1 - key.v0) * physicalDepth
             let mesh = MeshResource.generateBox(width: keyW * 0.92, height: blackKeyHeight, depth: keyD, cornerRadius: 0.002)
             let keyEntity = ModelEntity(mesh: mesh, materials: [blackMaterial])
+            
+            // Add CollisionComponent with box shape so touches and hits register!
+            keyEntity.components.set(CollisionComponent(shapes: [.generateBox(width: keyW * 0.92, height: blackKeyHeight * 2.0, depth: keyD)]))
             
             let localX = (key.centerU - 0.5) * physicalWidth
             let localZ = (key.centerV - 0.5) * physicalDepth
