@@ -6,12 +6,13 @@ import ARKit
 public struct TrackedFingertip {
     public let id: String
     public let fingerType: VNHumanHandPoseObservation.JointName
-    public let normalizedPoint: CGPoint // [0, 1] camera image space
-    public let worldPosition: SIMD3<Float>? // Projected onto desk plane via ARKit raycast
+    public let normalizedPoint: CGPoint // [0, 1] screen normalized coordinates
+    public let worldPosition: SIMD3<Float>?
     public let timestamp: TimeInterval
 }
 
 /// Native Apple Vision hand pose tracking running on Apple Neural Engine (ANE).
+/// Uses correct camera orientation mapping and responsive 1-Euro filtering.
 public final class VisionHandPoseTracker {
     public private(set) var fingertips: [TrackedFingertip] = []
     
@@ -32,7 +33,12 @@ public final class VisionHandPoseTracker {
         handPoseRequest.maximumHandCount = 2
     }
     
-    public func processFrame(pixelBuffer: CVPixelBuffer, timestamp: TimeInterval, orientation: CGImagePropertyOrientation = .up) -> [TrackedFingertip] {
+    public func processFrame(
+        pixelBuffer: CVPixelBuffer,
+        timestamp: TimeInterval,
+        orientation: CGImagePropertyOrientation = .right
+    ) -> [TrackedFingertip] {
+        // Landscape or Portrait camera frames from ARKit typically have .right orientation
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
         do {
             try handler.perform([handPoseRequest])
@@ -40,7 +46,10 @@ public final class VisionHandPoseTracker {
             return []
         }
         
-        guard let observations = handPoseRequest.results else { return [] }
+        guard let observations = handPoseRequest.results, !observations.isEmpty else {
+            return []
+        }
+        
         var currentFingertips: [TrackedFingertip] = []
         
         for (handIdx, observation) in observations.enumerated() {
@@ -48,12 +57,13 @@ public final class VisionHandPoseTracker {
             
             for joint in trackedJoints {
                 guard let recognizedPoint = try? observation.recognizedPoint(joint),
-                      recognizedPoint.confidence > 0.45 else { continue }
+                      recognizedPoint.confidence > 0.35 else { continue }
                 
+                // Vision normalized coordinates (origin is lower-left) -> Screen coordinates (origin is top-left)
                 let rawPoint = CGPoint(x: recognizedPoint.location.x, y: 1.0 - recognizedPoint.location.y)
                 let fingerId = "\(handPrefix)_\(joint.rawValue)"
                 
-                let filter = filters[fingerId] ?? OneEuroFilter2D()
+                let filter = filters[fingerId] ?? OneEuroFilter2D(minCutoff: 2.2, beta: 0.05, dCutoff: 1.0)
                 filters[fingerId] = filter
                 let smoothedPoint = filter.filter(point: rawPoint, timestamp: timestamp)
                 

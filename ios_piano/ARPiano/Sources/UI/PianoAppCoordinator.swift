@@ -19,8 +19,10 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
     public var keyboardModel: PianoKeyboardModel
     public var tapDetector: TapDetector
     
+    // Background frame processing without stalling UI
     private var isProcessingFrame = false
     private let processingQueue = DispatchQueue(label: "com.arpiano.visionQueue", qos: .userInteractive)
+    private var frameCounter: Int = 0
     
     public override init() {
         let initialModel = PianoKeyboardModel(preset: .keys49)
@@ -47,8 +49,8 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
     }
     
     public func handleScreenTap(at point: CGPoint) {
-        // If in placement mode, tap moves the entire piano to that desk point
-        if isAdjustingPlacement {
+        // If in placement mode or no surface, tap anchors the entire piano to that point
+        if isAdjustingPlacement || !surfaceManager.isSurfaceDetected {
             surfaceManager.placePianoAtScreenPoint(point)
             isAdjustingPlacement = false
             return
@@ -82,37 +84,62 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
         surfaceManager.pianoEntity?.highlightGuideKey(trainer.targetNote)
     }
     
-    // MARK: - ARSessionDelegate Vision Pipeline
+    // MARK: - ARSessionDelegate
+    
+    public func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        for anchor in anchors {
+            if let planeAnchor = anchor as? ARPlaneAnchor, planeAnchor.alignment == .horizontal {
+                DispatchQueue.main.async {
+                    self.surfaceManager.handlePlaneDetected(at: planeAnchor.transform)
+                }
+            }
+        }
+    }
+    
+    public func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
+        surfaceManager.session(session, cameraDidChangeTrackingState: camera)
+    }
     
     public func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        // Process every 2nd frame if needed to maintain smooth 60 FPS UI without thermal throttle
+        frameCounter += 1
+        if frameCounter % 2 != 0 && isProcessingFrame {
+            return
+        }
+        
         guard !isProcessingFrame else { return }
         isProcessingFrame = true
         
         let pixelBuffer = frame.capturedImage
         let timestamp = frame.timestamp
         
+        // Determine orientation based on camera interface orientation
+        let orientation: CGImagePropertyOrientation = .right
+        
         processingQueue.async { [weak self] in
             guard let self = self else { return }
             defer { self.isProcessingFrame = false }
             
-            // 1. Run Vision Hand Pose Tracking on frame
-            let tips = self.handTracker.processFrame(pixelBuffer: pixelBuffer, timestamp: timestamp)
+            let tips = self.handTracker.processFrame(
+                pixelBuffer: pixelBuffer,
+                timestamp: timestamp,
+                orientation: orientation
+            )
             
             DispatchQueue.main.async {
                 self.trackedFingertips = tips
-                self.processFingertips3D(tips: tips, frame: frame, timestamp: timestamp)
+                self.processFingertips3D(tips: tips, timestamp: timestamp)
             }
         }
     }
     
-    private func processFingertips3D(tips: [TrackedFingertip], frame: ARFrame, timestamp: TimeInterval) {
+    private func processFingertips3D(tips: [TrackedFingertip], timestamp: TimeInterval) {
         guard let pianoEntity = surfaceManager.pianoEntity,
               let tableAnchor = surfaceManager.tableAnchor else { return }
         
         var observations: [Finger3DObservation] = []
         let arView = surfaceManager.arView
         
-        // Desk plane world normal and position
         let deskWorldTransform = tableAnchor.transformMatrix(relativeTo: nil)
         let deskPlanePos = SIMD3<Float>(deskWorldTransform.columns.3.x, deskWorldTransform.columns.3.y, deskWorldTransform.columns.3.z)
         let deskNormal = normalize(SIMD3<Float>(deskWorldTransform.columns.1.x, deskWorldTransform.columns.1.y, deskWorldTransform.columns.1.z))
@@ -123,19 +150,25 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
                 y: tip.normalizedPoint.y * arView.bounds.height
             )
             
-            // Raycast onto horizontal surface
-            if let result = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first {
-                let hitWorldPos = SIMD3<Float>(result.worldTransform.columns.3.x, result.worldTransform.columns.3.y, result.worldTransform.columns.3.z)
-                
-                // Map to piano local coordinates
-                let localPos = pianoEntity.convert(position: hitWorldPos, from: nil)
+            // 1. Raycast directly onto the piano entity local bounding box or table plane
+            var targetWorldPos: SIMD3<Float>?
+            
+            if let rayHit = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first {
+                targetWorldPos = SIMD3<Float>(rayHit.worldTransform.columns.3.x, rayHit.worldTransform.columns.3.y, rayHit.worldTransform.columns.3.z)
+            } else if let unprojected = arView.unproject(screenPoint, ontoPlane: deskWorldTransform) {
+                targetWorldPos = unprojected
+            }
+            
+            if let worldPos = targetWorldPos {
+                let localPos = pianoEntity.convert(position: worldPos, from: nil)
                 let u = (localPos.x / pianoEntity.physicalWidth) + 0.5
                 let v = (localPos.z / pianoEntity.physicalDepth) + 0.5
                 
-                // Height above desk surface (dot product with desk normal)
-                let heightAboveDesk = dot(hitWorldPos - deskPlanePos, deskNormal)
+                // Height in meters above desk surface (distance along normal)
+                let heightAboveDesk = abs(dot(worldPos - deskPlanePos, deskNormal))
                 
-                if u >= -0.05 && u <= 1.05 && v >= -0.05 && v <= 1.05 {
+                // Check if finger is roughly within keyboard area
+                if u >= -0.08 && u <= 1.08 && v >= -0.08 && v <= 1.08 {
                     let clampedU = max(0.0, min(1.0, u))
                     let clampedV = max(0.0, min(1.0, v))
                     observations.append(Finger3DObservation(
@@ -149,7 +182,7 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
             }
         }
         
-        // 2. Feed into 3D Height + Velocity Tap Detector
+        // Feed into 3D Height + Velocity Tap Detector
         let events = tapDetector.update(observations: observations)
         for event in events {
             switch event.type {

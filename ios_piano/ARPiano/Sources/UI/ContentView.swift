@@ -203,6 +203,17 @@ public struct ContentView: View {
                 }
                 
                 Button {
+                    coordinator.surfaceManager.repositionPianoAtCenter()
+                } label: {
+                    Image(systemName: "scope")
+                        .font(.system(size: 14))
+                        .padding(8)
+                        .background(Color.black.opacity(0.5))
+                        .foregroundColor(.white)
+                        .cornerRadius(10)
+                }
+                
+                Button {
                     coordinator.trainer.isEnabled.toggle()
                     coordinator.updateGuideHighlight()
                 } label: {
