@@ -35,9 +35,9 @@ public final class TapDetector {
     public var sensitivity: Float // [0.1 .. 1.0]
     public var cooldownDuration: TimeInterval
     
-    // Physical contact threshold in meters (e.g. 0.012 = 1.2 cm from surface)
-    public var contactThresholdMeters: Float = 0.015
-    public var releaseThresholdMeters: Float = 0.024
+    // Physical contact threshold in meters (e.g. 0.025 = 2.5 cm from surface)
+    public var contactThresholdMeters: Float = 0.025
+    public var releaseThresholdMeters: Float = 0.038
     
     private struct FingerState {
         var state: String = "IDLE" // "IDLE" or "PRESSED"
@@ -53,7 +53,7 @@ public final class TapDetector {
     private var fingerStates: [String: FingerState] = [:]
     private var activeKeyHolders: [String: Set<String>] = [:]
     
-    public init(keyboard: PianoKeyboardModel, sensitivity: Float = 0.65, cooldown: TimeInterval = 0.07) {
+    public init(keyboard: PianoKeyboardModel, sensitivity: Float = 0.65, cooldown: TimeInterval = 0.05) {
         self.keyboard = keyboard
         self.sensitivity = max(0.1, min(1.0, sensitivity))
         self.cooldownDuration = cooldown
@@ -68,7 +68,7 @@ public final class TapDetector {
         var seenIds = Set<String>()
         
         // Speed threshold: higher sensitivity requires softer tap speed (m/s)
-        let minDownwardSpeed: Float = 0.12 * (1.25 - 0.7 * sensitivity)
+        let minDownwardSpeed: Float = 0.08 * (1.25 - 0.7 * sensitivity)
         
         for obs in observations {
             seenIds.insert(obs.id)
@@ -85,15 +85,15 @@ public final class TapDetector {
             }
             
             // Keep track of peak downward stroke speed
-            if obs.timestamp - fstate.peakTime > 0.14 {
-                fstate.peakDownVelocity *= 0.4
+            if obs.timestamp - fstate.peakTime > 0.16 {
+                fstate.peakDownVelocity *= 0.5
             }
             if downVelocity >= fstate.peakDownVelocity {
                 fstate.peakDownVelocity = downVelocity
                 fstate.peakTime = obs.timestamp
             } else if downVelocity < 0.0 {
                 // Moving upward resets downward momentum
-                fstate.peakDownVelocity = max(0.0, fstate.peakDownVelocity * 0.5)
+                fstate.peakDownVelocity = max(0.0, fstate.peakDownVelocity * 0.4)
             }
             
             fstate.prevHeight = obs.heightAboveDesk
@@ -101,15 +101,16 @@ public final class TapDetector {
             fstate.lastSeenTime = obs.timestamp
             
             if fstate.state == "IDLE" {
-                // Must be physically close to desk surface (< threshold) AND have downward impact
+                // Must be physically close to desk surface (< threshold)
                 let isNearSurface = obs.heightAboveDesk <= contactThresholdMeters
+                // Either downward impact OR firm contact on key surface
                 let hadDownwardStrike = fstate.peakDownVelocity >= minDownwardSpeed
-                // Deceleration condition: finger slowed down or stopped upon hitting the surface
-                let decelerated = downVelocity <= fstate.peakDownVelocity * 0.45 || downVelocity <= 0.04
+                let decelerated = downVelocity <= fstate.peakDownVelocity * 0.55 || downVelocity <= 0.05
+                let directContact = obs.heightAboveDesk <= (contactThresholdMeters * 0.6)
                 let cooldownOk = (obs.timestamp - fstate.lastTapTime) >= cooldownDuration
                 
-                if let targetKey = key, isNearSurface && hadDownwardStrike && decelerated && cooldownOk {
-                    let vel = computeVelocity(peakSpeed: fstate.peakDownVelocity)
+                if let targetKey = key, isNearSurface && ((hadDownwardStrike && decelerated) || directContact) && cooldownOk {
+                    let vel = computeVelocity(peakSpeed: max(fstate.peakDownVelocity, 0.15))
                     fstate.state = "PRESSED"
                     fstate.activeKey = targetKey
                     fstate.lastTapTime = obs.timestamp
@@ -127,7 +128,7 @@ public final class TapDetector {
             } else {
                 // In PRESSED state: release if lifted above surface or moved off key
                 let liftedAboveDesk = obs.heightAboveDesk > releaseThresholdMeters
-                let movingUpFast = downVelocity < -0.15
+                let movingUpFast = downVelocity < -0.12
                 let offKey = (key?.name != fstate.activeKey?.name)
                 
                 if liftedAboveDesk || movingUpFast || offKey {

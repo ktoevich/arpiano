@@ -11,6 +11,11 @@ public struct ARViewContainer: UIViewRepresentable {
         let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         arView.addGestureRecognizer(tapGesture)
         
+        // Drag / Pan gesture with 1 finger to move/slide keyboard along the desk in real time
+        let panGesture = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        panGesture.maximumNumberOfTouches = 1
+        arView.addGestureRecognizer(panGesture)
+        
         // Pinch gesture to resize keyboard directly on table
         let pinchGesture = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
         arView.addGestureRecognizer(pinchGesture)
@@ -39,6 +44,14 @@ public struct ARViewContainer: UIViewRepresentable {
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             let location = gesture.location(in: gesture.view)
             parent.coordinator.handleScreenTap(at: location)
+        }
+        
+        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard parent.coordinator.isAdjustingPlacement else { return }
+            let location = gesture.location(in: gesture.view)
+            if gesture.state == .began || gesture.state == .changed {
+                parent.coordinator.surfaceManager.placePianoAtScreenPoint(location)
+            }
         }
         
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {

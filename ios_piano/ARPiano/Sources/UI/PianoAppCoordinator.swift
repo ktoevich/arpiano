@@ -49,8 +49,8 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
     }
     
     public func handleScreenTap(at point: CGPoint) {
-        // If in placement mode or no surface, tap anchors the entire piano to that point
-        if isAdjustingPlacement || !surfaceManager.isSurfaceDetected {
+        // If in placement mode, move the piano to that tapped desk spot
+        if isAdjustingPlacement {
             surfaceManager.placePianoAtScreenPoint(point)
             isAdjustingPlacement = false
             return
@@ -75,7 +75,7 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
                 piano.setKeyPressed(noteName, isPressed: false)
             }
         } else {
-            // Tap outside keys re-anchors to desk
+            // Tap outside keys moves / re-anchors piano to tapped desk point
             surfaceManager.placePianoAtScreenPoint(point)
         }
     }
@@ -130,20 +130,16 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
         guard !isProcessingFrame else { return }
         isProcessingFrame = true
         
-        let pixelBuffer = frame.capturedImage
+        let viewBounds = surfaceManager.arView.bounds
         let timestamp = frame.timestamp
-        
-        // Determine orientation based on camera interface orientation
-        let orientation: CGImagePropertyOrientation = .right
         
         processingQueue.async { [weak self] in
             guard let self = self else { return }
             defer { self.isProcessingFrame = false }
             
             let tips = self.handTracker.processFrame(
-                pixelBuffer: pixelBuffer,
-                timestamp: timestamp,
-                orientation: orientation
+                frame: frame,
+                viewBounds: viewBounds
             )
             
             DispatchQueue.main.async {
@@ -170,10 +166,12 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
                 y: tip.normalizedPoint.y * arView.bounds.height
             )
             
-            // 1. Raycast directly onto the piano entity local bounding box or table plane
+            // 1. Raycast using LiDAR mesh, physical plane, or unprojection
             var targetWorldPos: SIMD3<Float>?
             
-            if let rayHit = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first {
+            if let rayHit = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .horizontal).first {
+                targetWorldPos = SIMD3<Float>(rayHit.worldTransform.columns.3.x, rayHit.worldTransform.columns.3.y, rayHit.worldTransform.columns.3.z)
+            } else if let rayHit = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .horizontal).first {
                 targetWorldPos = SIMD3<Float>(rayHit.worldTransform.columns.3.x, rayHit.worldTransform.columns.3.y, rayHit.worldTransform.columns.3.z)
             } else if let unprojected = arView.unproject(screenPoint, ontoPlane: deskWorldTransform) {
                 targetWorldPos = unprojected
