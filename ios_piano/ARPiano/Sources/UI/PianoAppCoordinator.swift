@@ -97,7 +97,27 @@ public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDel
     }
     
     public func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
-        surfaceManager.session(session, cameraDidChangeTrackingState: camera)
+        DispatchQueue.main.async {
+            switch camera.trackingState {
+            case .normal:
+                self.surfaceManager.trackingStatus = self.surfaceManager.isSurfaceDetected ? "Ready" : "Move iPhone slowly over desk..."
+            case .limited(let reason):
+                switch reason {
+                case .initializing:
+                    self.surfaceManager.trackingStatus = "Initializing AR..."
+                case .excessiveMotion:
+                    self.surfaceManager.trackingStatus = "Too fast! Slow down."
+                case .insufficientFeatures:
+                    self.surfaceManager.trackingStatus = "Point camera at a textured surface/desk."
+                case .relocalizing:
+                    self.surfaceManager.trackingStatus = "Relocalizing..."
+                @unknown default:
+                    self.surfaceManager.trackingStatus = "Tracking limited."
+                }
+            case .notAvailable:
+                self.surfaceManager.trackingStatus = "AR not available."
+            }
+        }
     }
     
     public func session(_ session: ARSession, didUpdate frame: ARFrame) {
