@@ -18,6 +18,8 @@
 		A10009 /* MelodyTrainerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10009 /* MelodyTrainerModel.swift */; };
 		A10010 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10010 /* ContentView.swift */; };
 		A10011 /* PianoAppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10011 /* PianoAppCoordinator.swift */; };
+		A10012 /* DepthSampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10012 /* DepthSampler.swift */; };
+		A10013 /* HandTouchPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10013 /* HandTouchPipeline.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -33,6 +35,8 @@
 		B10009 /* MelodyTrainerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MelodyTrainerModel.swift; sourceTree = "<group>"; };
 		B10010 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		B10011 /* PianoAppCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PianoAppCoordinator.swift; sourceTree = "<group>"; };
+		B10012 /* DepthSampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DepthSampler.swift; sourceTree = "<group>"; };
+		B10013 /* HandTouchPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HandTouchPipeline.swift; sourceTree = "<group>"; };
 		B20001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -90,6 +94,7 @@
 			children = (
 				B10003 /* PianoEntity.swift */,
 				B10004 /* ARSurfaceManager.swift */,
+				B10012 /* DepthSampler.swift */,
 			);
 			path = AR;
 			sourceTree = "<group>";
@@ -99,6 +104,7 @@
 			children = (
 				B10005 /* VisionHandPoseTracker.swift */,
 				B10006 /* OneEuroFilter2D.swift */,
+				B10013 /* HandTouchPipeline.swift */,
 			);
 			path = Vision;
 			sourceTree = "<group>";
@@ -216,6 +222,8 @@
 				A10009 /* MelodyTrainerModel.swift in Sources */,
 				A10010 /* ContentView.swift in Sources */,
 				A10011 /* PianoAppCoordinator.swift in Sources */,
+				A10012 /* DepthSampler.swift in Sources */,
+				A10013 /* HandTouchPipeline.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -277,12 +285,11 @@
 		G10001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Manual;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGNING_ALLOWED = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ARPiano/Resources/Info.plist;
@@ -290,7 +297,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.arpiano.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -302,12 +309,11 @@
 		G10002 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Manual;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGNING_ALLOWED = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ARPiano/Resources/Info.plist;
@@ -315,7 +321,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.arpiano.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

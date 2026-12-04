@@ -35,7 +35,7 @@ import sys, json
 data = json.load(sys.stdin)
 arts = data.get('artifacts', [])
 for a in arts:
-    if 'IPA' in a.get('name', ''):
+    if a.get('name', '') == 'ARPiano-IPA':
         print(a.get('archive_download_url', ''))
         break
 ")

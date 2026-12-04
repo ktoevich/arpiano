@@ -3,406 +3,431 @@ import RealityKit
 import ARKit
 import UIKit
 
-public struct ARViewContainer: UIViewRepresentable {
-    @ObservedObject var coordinator: PianoAppCoordinator
+// MARK: - AR view + gestures
 
-    public func makeUIView(context: Context) -> ARView {
-        let arView = coordinator.surfaceManager.arView
+struct ARViewContainer: UIViewRepresentable {
+    let coordinator: PianoAppCoordinator
 
-        // Tap = play key or place piano
-        let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-        arView.addGestureRecognizer(tapGesture)
+    func makeUIView(context: Context) -> ARView {
+        let arView = coordinator.surface.arView
+        let handler = context.coordinator
 
-        // 1-finger pan = move piano (always active, moves piano when isMovingPiano)
-        let panGesture = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-        panGesture.minimumNumberOfTouches = 1
-        panGesture.maximumNumberOfTouches = 1
-        arView.addGestureRecognizer(panGesture)
+        let tap = UITapGestureRecognizer(target: handler, action: #selector(GestureHandler.handleTap(_:)))
+        let pinch = UIPinchGestureRecognizer(target: handler, action: #selector(GestureHandler.handlePinch(_:)))
+        let rotation = UIRotationGestureRecognizer(target: handler, action: #selector(GestureHandler.handleRotation(_:)))
+        pinch.delegate = handler
+        rotation.delegate = handler
 
-        // 2-finger pinch = resize
-        let pinchGesture = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
-        arView.addGestureRecognizer(pinchGesture)
-
-        // 2-finger rotation = rotate
-        let rotationGesture = UIRotationGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleRotation(_:)))
-        arView.addGestureRecognizer(rotationGesture)
-
-        // Allow simultaneous pinch + rotation
-        pinchGesture.delegate = context.coordinator
-        rotationGesture.delegate = context.coordinator
-
+        arView.addGestureRecognizer(tap)
+        arView.addGestureRecognizer(pinch)
+        arView.addGestureRecognizer(rotation)
         return arView
     }
 
-    public func updateUIView(_ uiView: ARView, context: Context) {}
+    func updateUIView(_ uiView: ARView, context: Context) {}
 
-    public func makeCoordinator() -> Coordinator {
-        Coordinator(self)
+    func makeCoordinator() -> GestureHandler {
+        GestureHandler(coordinator: coordinator)
     }
 
-    public class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        let parent: ARViewContainer
-        private var initialWidth: Float = 0.68
+    final class GestureHandler: NSObject, UIGestureRecognizerDelegate {
+        private let coordinator: PianoAppCoordinator
+        private var pinchStartScale: Float = 1.0
 
-        init(_ parent: ARViewContainer) {
-            self.parent = parent
+        init(coordinator: PianoAppCoordinator) {
+            self.coordinator = coordinator
         }
 
+        /// Tap: place the piano (while previewing) or play the key under the finger.
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard gesture.state == .ended else { return }
-            let loc = gesture.location(in: gesture.view)
-            parent.coordinator.handleScreenTap(at: loc)
+            coordinator.handleScreenTap(at: gesture.location(in: gesture.view))
         }
 
-        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
-            let loc = gesture.location(in: gesture.view)
-            parent.coordinator.handlePanDrag(at: loc, state: gesture.state)
-        }
-
+        /// Pinch: resize the keyboard.
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-            let coord = parent.coordinator
-            if gesture.state == .began {
-                initialWidth = coord.surfaceManager.pianoEntity?.physicalWidth ?? (coord.keyboardScaleCm / 100.0)
-            } else if gesture.state == .changed {
-                let newWidth = initialWidth * Float(gesture.scale)
-                coord.setKeyboardWidthMeters(newWidth)
+            switch gesture.state {
+            case .began:
+                pinchStartScale = coordinator.scale
+            case .changed:
+                coordinator.setScale(pinchStartScale * Float(gesture.scale))
+            default:
+                break
             }
         }
 
+        /// Two-finger twist: rotate the keyboard on the table.
         @objc func handleRotation(_ gesture: UIRotationGestureRecognizer) {
-            if gesture.state == .changed {
-                parent.coordinator.surfaceManager.rotatePiano(byRadians: Float(gesture.rotation))
-                gesture.rotation = 0
-            }
+            guard gesture.state == .changed else { return }
+            // Clockwise on screen = negative rotation around the up axis.
+            coordinator.rotatePiano(by: -Float(gesture.rotation))
+            gesture.rotation = 0
         }
 
-        // Allow pinch + rotation simultaneously
-        public func gestureRecognizer(_ gr1: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith gr2: UIGestureRecognizer) -> Bool {
-            return (gr1 is UIPinchGestureRecognizer || gr1 is UIRotationGestureRecognizer) &&
-                   (gr2 is UIPinchGestureRecognizer || gr2 is UIRotationGestureRecognizer)
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            let twoFinger: (UIGestureRecognizer) -> Bool = {
+                $0 is UIPinchGestureRecognizer || $0 is UIRotationGestureRecognizer
+            }
+            return twoFinger(gestureRecognizer) && twoFinger(other)
         }
     }
 }
 
-public struct ContentView: View {
-    @StateObject var coordinator = PianoAppCoordinator()
-    @State private var showSettings: Bool = false
+// MARK: - Main screen
 
-    public var body: some View {
+struct ContentView: View {
+    @StateObject private var coordinator = PianoAppCoordinator()
+    @State private var showSettings = false
+
+    var body: some View {
         ZStack {
-            // 1. AR Camera & 3D RealityKit Scene
             ARViewContainer(coordinator: coordinator)
-                .edgesIgnoringSafeArea(.all)
+                .ignoresSafeArea()
 
-            // 2. Fingertip Debug Overlay
-            FingertipsOverlayView(fingertips: coordinator.trackedFingertips)
-                .allowsHitTesting(false)
-
-            // 3. HUD
-            VStack {
-                topStatusBar
-
-                if coordinator.isMovingPiano {
-                    moveBanner
-                } else if coordinator.trainer.isEnabled, let target = coordinator.trainer.targetNote {
-                    guideBanner(targetNote: target)
-                }
-
-                Spacer()
-
-                bottomControlBar
+            if coordinator.showFingers && coordinator.placement == .placed {
+                FingerOverlayView(model: coordinator.overlay, showHeights: coordinator.showHeights)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
-            .padding(.horizontal)
-            .padding(.top, 10)
-            .padding(.bottom, 24)
+
+            if coordinator.placement != .placed {
+                CrosshairView(found: coordinator.placement == .preview)
+                    .allowsHitTesting(false)
+            }
+
+            if let text = coordinator.calibrationText {
+                Text(text)
+                    .font(.title3.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 14)
+                    .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16))
+                    .allowsHitTesting(false)
+            }
+
+            VStack(spacing: 0) {
+                topBar
+                Spacer(minLength: 0)
+                bottomBar
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheetView(coordinator: coordinator)
         }
+        .onAppear {
+            // Hands are on the table, not on the screen – never let the display sleep.
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
     }
 
-    private var topStatusBar: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("AR Piano")
-                    .font(.headline)
-                    .foregroundColor(.white)
-                Text(coordinator.surfaceManager.trackingStatus)
-                    .font(.caption2)
-                    .foregroundColor(.white.opacity(0.85))
-            }
-            Spacer()
+    // MARK: Top
 
-            Text(coordinator.currentPreset.rawValue)
-                .font(.caption2)
-                .fontWeight(.semibold)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(0.5))
-                .foregroundColor(.cyan)
-                .cornerRadius(12)
+    private var topBar: some View {
+        HStack(alignment: .top, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(coordinator.statusIsGood ? Color.green : Color.orange)
+                    .frame(width: 9, height: 9)
+                Text(coordinator.statusText)
+                    .font(.footnote.weight(.medium))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+
+            if coordinator.trainer.isEnabled, let target = coordinator.trainer.targetNote {
+                HStack(spacing: 6) {
+                    Image(systemName: "music.note")
+                    Text("Нота: \(target)")
+                        .fontWeight(.bold)
+                    Text(coordinator.trainer.progressText)
+                        .foregroundColor(.white.opacity(0.7))
+                }
+                .font(.footnote)
+                .foregroundColor(.orange)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
+
+            Spacer(minLength: 0)
 
             Button {
                 showSettings = true
             } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 18))
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 17))
                     .foregroundColor(.white)
-                    .padding(8)
-                    .background(Color.black.opacity(0.5))
-                    .clipShape(Circle())
+                    .frame(width: 38, height: 38)
+                    .background(.ultraThinMaterial, in: Circle())
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Material.ultraThinMaterial)
-        .cornerRadius(16)
     }
 
-    private var moveBanner: some View {
-        HStack {
-            Image(systemName: "hand.draw.fill")
-                .foregroundColor(.yellow)
-            Text("Drag piano to new position on the desk")
-                .font(.caption)
-                .fontWeight(.medium)
-                .foregroundColor(.white)
-            Spacer()
-            Button("Done") {
-                coordinator.isMovingPiano = false
-            }
-            .font(.caption)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.yellow)
-            .foregroundColor(.black)
-            .cornerRadius(8)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.75))
-        .cornerRadius(12)
-        .padding(.top, 6)
-    }
+    // MARK: Bottom
 
-    private func guideBanner(targetNote: String) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "music.note")
-                .foregroundColor(.orange)
-            Text("Play:")
-                .font(.subheadline)
-                .foregroundColor(.white.opacity(0.9))
-            Text(targetNote)
-                .font(.title2)
-                .fontWeight(.bold)
-                .foregroundColor(.orange)
-            Spacer()
-            Text(coordinator.trainer.currentSong.title)
-                .font(.caption)
-                .foregroundColor(.white.opacity(0.7))
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Material.ultraThinMaterial)
-        .cornerRadius(14)
-        .padding(.top, 6)
-    }
-
-    private var bottomControlBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                // Move piano toggle
-                Button {
-                    coordinator.isMovingPiano.toggle()
-                } label: {
-                    Label(
-                        coordinator.isMovingPiano ? "Moving…" : "Move Piano",
-                        systemImage: "arrow.up.and.down.and.arrow.left.and.right"
-                    )
-                    .font(.caption)
-                    .fontWeight(.medium)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(coordinator.isMovingPiano ? Color.yellow : Color.blue.opacity(0.8))
-                    .foregroundColor(coordinator.isMovingPiano ? .black : .white)
-                    .cornerRadius(12)
+    @ViewBuilder
+    private var bottomBar: some View {
+        if coordinator.placement == .placed {
+            HStack(spacing: 8) {
+                barButton("Переместить", icon: "arrow.up.and.down.and.arrow.left.and.right") {
+                    coordinator.movePiano()
                 }
-
-                // Re-center
-                Button {
-                    coordinator.surfaceManager.repositionPianoAtCenter()
-                } label: {
-                    Image(systemName: "scope")
-                        .font(.system(size: 14))
-                        .padding(8)
-                        .background(Color.black.opacity(0.5))
-                        .foregroundColor(.white)
-                        .cornerRadius(10)
+                barButton("180°", icon: "arrow.triangle.2.circlepath") {
+                    coordinator.flipPiano()
                 }
-
-                // Melody trainer
-                Button {
+                barButton(
+                    "Тренер",
+                    icon: "graduationcap.fill",
+                    active: coordinator.trainer.isEnabled
+                ) {
                     coordinator.trainer.isEnabled.toggle()
-                    coordinator.updateGuideHighlight()
-                } label: {
-                    Label(
-                        coordinator.trainer.isEnabled ? "Training ON" : "Trainer",
-                        systemImage: "graduationcap.fill"
-                    )
-                    .font(.caption)
-                    .fontWeight(.medium)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(coordinator.trainer.isEnabled ? Color.orange : Color.black.opacity(0.5))
-                    .foregroundColor(.white)
-                    .cornerRadius(12)
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
 
-                // Quick size slider
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.left.and.right")
-                        .font(.caption2)
-                        .foregroundColor(.white.opacity(0.8))
-                    Slider(
-                        value: Binding(
-                            get: { Double(coordinator.keyboardScaleCm) },
-                            set: { coordinator.setKeyboardWidthMeters(Float($0) / 100.0) }
-                        ),
-                        in: 30.0...150.0
-                    )
-                    .frame(width: 110)
-                    Text("\(Int(coordinator.keyboardScaleCm))cm")
-                        .font(.caption2)
+                HStack(spacing: 4) {
+                    sizeButton("minus") { coordinator.setScale(coordinator.scale / 1.05) }
+                    Text("\(Int(coordinator.widthCm.rounded())) см")
+                        .font(.footnote.monospacedDigit())
                         .foregroundColor(.white)
-                        .frame(width: 36)
+                        .frame(minWidth: 52)
+                    sizeButton("plus") { coordinator.setScale(coordinator.scale * 1.05) }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial, in: Capsule())
             }
+        } else {
+            HStack(spacing: 10) {
+                Text("Щипок — размер, поворот двумя пальцами — угол")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.9))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
 
-            // Preset picker
-            Picker("Layout", selection: $coordinator.currentPreset) {
-                Text("25k").tag(KeyboardLayoutPreset.keys25)
-                Text("49k").tag(KeyboardLayoutPreset.keys49)
-                Text("61k").tag(KeyboardLayoutPreset.keys61)
-                Text("88k").tag(KeyboardLayoutPreset.full88)
-            }
-            .pickerStyle(SegmentedPickerStyle())
-            .onChange(of: coordinator.currentPreset) { newPreset in
-                coordinator.changePreset(newPreset)
+                Spacer(minLength: 0)
+
+                barButton("180°", icon: "arrow.triangle.2.circlepath") {
+                    coordinator.flipPiano()
+                }
+
+                Button {
+                    coordinator.placePiano()
+                } label: {
+                    Label("Поставить здесь", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(
+                            coordinator.placement == .preview ? Color.green : Color.gray.opacity(0.6),
+                            in: Capsule()
+                        )
+                }
+                .disabled(coordinator.placement != .preview)
             }
         }
-        .padding(10)
-        .background(Material.ultraThinMaterial)
-        .cornerRadius(16)
+    }
+
+    private func barButton(
+        _ title: String,
+        icon: String,
+        active: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.footnote.weight(.medium))
+                .foregroundColor(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background {
+                    if active {
+                        Capsule().fill(Color.orange)
+                    } else {
+                        Capsule().fill(.ultraThinMaterial)
+                    }
+                }
+        }
+    }
+
+    private func sizeButton(_ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(.white)
+                .frame(width: 32, height: 30)
+        }
     }
 }
 
-public struct FingertipsOverlayView: View {
-    public let fingertips: [TrackedFingertip]
+// MARK: - Overlays
 
-    public var body: some View {
+/// Target mark in the screen centre: the piano is placed on the surface it points at.
+struct CrosshairView: View {
+    let found: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(found ? Color.green : Color.white.opacity(0.8), lineWidth: 2)
+                .frame(width: 34, height: 34)
+            Circle()
+                .fill(found ? Color.green : Color.white.opacity(0.8))
+                .frame(width: 5, height: 5)
+        }
+    }
+}
+
+/// Fingertip markers: grey = away, yellow = hovering, orange = close, green = pressing.
+struct FingerOverlayView: View {
+    @ObservedObject var model: FingerOverlayModel
+    let showHeights: Bool
+
+    var body: some View {
         GeometryReader { geo in
-            ForEach(fingertips, id: \.id) { tip in
-                let x = tip.normalizedPoint.x * geo.size.width
-                let y = tip.normalizedPoint.y * geo.size.height
-                Circle()
-                    .stroke(Color.cyan, lineWidth: 2.5)
-                    .background(Circle().fill(Color.white.opacity(0.55)))
-                    .frame(width: 18, height: 18)
-                    .position(x: x, y: y)
+            ForEach(model.dots) { dot in
+                ZStack {
+                    Circle()
+                        .fill(color(for: dot.level).opacity(0.55))
+                        .frame(width: 14, height: 14)
+                    Circle()
+                        .stroke(color(for: dot.level), lineWidth: 2)
+                        .frame(width: 14, height: 14)
+                    if showHeights, let mm = dot.heightMM {
+                        Text("\(mm)")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 3)
+                            .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 3))
+                            .offset(y: -17)
+                    }
+                }
+                .position(x: dot.point.x * geo.size.width, y: dot.point.y * geo.size.height)
             }
+        }
+    }
+
+    private func color(for level: FingerDot.Level) -> Color {
+        switch level {
+        case .away: return .gray
+        case .hovering: return .yellow
+        case .near: return .orange
+        case .pressed: return .green
         }
     }
 }
 
-public struct SettingsSheetView: View {
-    @ObservedObject var coordinator: PianoAppCoordinator
-    @Environment(\.dismiss) var dismiss
+// MARK: - Settings
 
-    public var body: some View {
+struct SettingsSheetView: View {
+    @ObservedObject var coordinator: PianoAppCoordinator
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("Keyboard Model & Keys")) {
-                    Picker("Preset", selection: $coordinator.currentPreset) {
+                Section(header: Text("Клавиатура")) {
+                    Picker("Раскладка", selection: $coordinator.preset) {
                         ForEach(KeyboardLayoutPreset.allCases) { preset in
-                            Text(preset.rawValue).tag(preset)
+                            Text(preset.title).tag(preset)
                         }
                     }
-                    .onChange(of: coordinator.currentPreset) { newPreset in
-                        coordinator.changePreset(newPreset)
-                    }
 
-                    HStack {
-                        Text("Width on Desk")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Ширина на столе: \(Int(coordinator.widthCm.rounded())) см")
                         Slider(
                             value: Binding(
-                                get: { Double(coordinator.keyboardScaleCm) },
-                                set: { coordinator.setKeyboardWidthMeters(Float($0) / 100.0) }
+                                get: { coordinator.widthCm },
+                                set: { coordinator.setWidthCm($0) }
                             ),
-                            in: 30.0...180.0
+                            in: coordinator.widthRangeCm
                         )
-                        Text("\(Int(coordinator.keyboardScaleCm)) cm")
-                            .font(.caption)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Непрозрачность клавиш: \(Int((coordinator.keyOpacity * 100).rounded()))%")
+                        Slider(value: $coordinator.keyOpacity, in: 0.2...1.0)
                     }
                 }
 
-                Section(header: Text("Hand Tap Accuracy")) {
-                    HStack {
-                        Text("Sensitivity")
-                        Slider(value: $coordinator.tapDetector.sensitivity, in: 0.1...1.0)
-                        Text(String(format: "%.0f%%", coordinator.tapDetector.sensitivity * 100))
-                            .font(.caption)
-                            .frame(width: 36)
-                    }
-                    HStack {
-                        Text("Contact Height")
-                        Slider(
-                            value: Binding(
-                                get: { Double(coordinator.tapDetector.contactThresholdMeters * 100.0) },
-                                set: {
-                                    coordinator.tapDetector.contactThresholdMeters = Float($0) / 100.0
-                                    coordinator.tapDetector.releaseThresholdMeters = Float($0) * 1.6 / 100.0
-                                }
-                            ),
-                            in: 0.5...4.0,
-                            step: 0.5
+                Section(
+                    header: Text("Касание пальцев (LiDAR)"),
+                    footer: Text("Калибровка измеряет, как датчик видит ваши пальцы, лежащие на столе. Если ноты срабатывают сами — уменьшите порог, если не срабатывают — увеличьте. Включите «Высоту в мм», чтобы видеть измерения: у лежащего пальца должно быть около 0.")
+                ) {
+                    Button {
+                        dismiss()
+                        coordinator.startCalibration()
+                    } label: {
+                        Label(
+                            coordinator.isCalibrated ? "Откалибровать заново" : "Калибровка касания",
+                            systemImage: "hand.point.down.fill"
                         )
-                        Text(String(format: "%.1fcm", coordinator.tapDetector.contactThresholdMeters * 100))
-                            .font(.caption)
-                            .frame(width: 40)
                     }
-                    Text("Distance from table surface to trigger a note. Lower = must touch closer. Default ~2.5 cm.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    .disabled(coordinator.placement != .placed)
+
+                    if coordinator.isCalibrated {
+                        Button("Сбросить калибровку", role: .destructive) {
+                            coordinator.resetCalibration()
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Порог касания: \(Int(coordinator.touchThresholdMM.rounded())) мм")
+                        Slider(value: $coordinator.touchThresholdMM, in: 3...25, step: 1)
+                    }
+
+                    Toggle("Показывать точки пальцев", isOn: $coordinator.showFingers)
+                    Toggle("Высота в мм у точек", isOn: $coordinator.showHeights)
+                    Toggle("Руки поверх клавиш", isOn: $coordinator.handOcclusion)
                 }
 
-                Section(header: Text("Instrument Sound")) {
-                    Picker("Timbre", selection: $coordinator.audio.currentTimbre) {
+                Section(header: Text("Звук")) {
+                    Picker("Тембр", selection: $coordinator.timbre) {
                         ForEach(InstrumentTimbre.allCases) { timbre in
-                            Text(timbre.rawValue).tag(timbre)
+                            Text(timbre.title).tag(timbre)
                         }
                     }
-                    HStack {
-                        Text("Volume")
-                        Slider(value: $coordinator.audio.masterVolume, in: 0.1...1.0)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Громкость: \(Int((coordinator.volume * 100).rounded()))%")
+                        Slider(value: $coordinator.volume, in: 0.1...1.0)
                     }
                 }
 
-                Section(header: Text("Melody Guide")) {
-                    Picker("Song", selection: $coordinator.trainer.selectedSongIndex) {
-                        ForEach(0..<MelodyTrainerModel.availableSongs.count, id: \.self) { idx in
-                            Text(MelodyTrainerModel.availableSongs[idx].title).tag(idx)
+                Section(header: Text("Тренер мелодий")) {
+                    Toggle("Подсвечивать следующую ноту", isOn: $coordinator.trainer.isEnabled)
+                    Picker("Мелодия", selection: $coordinator.trainer.selectedSongIndex) {
+                        ForEach(MelodyTrainer.availableSongs.indices, id: \.self) { index in
+                            Text(MelodyTrainer.availableSongs[index].title).tag(index)
                         }
                     }
-                    Toggle("Enable Melody Guide", isOn: $coordinator.trainer.isEnabled)
-                        .onChange(of: coordinator.trainer.isEnabled) { _ in
-                            coordinator.updateGuideHighlight()
-                        }
+                }
+
+                Section {
+                    Button("Сбросить AR и найти стол заново", role: .destructive) {
+                        dismiss()
+                        coordinator.resetAR()
+                    }
                 }
             }
-            .navigationTitle("AR Piano Settings")
-            .navigationBarItems(trailing: Button("Done") { dismiss() })
+            .navigationTitle("Настройки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
         }
+        .navigationViewStyle(.stack)
     }
 }

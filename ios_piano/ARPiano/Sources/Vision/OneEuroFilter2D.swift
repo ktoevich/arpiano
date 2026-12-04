@@ -1,64 +1,77 @@
 import Foundation
 import CoreGraphics
 
-/// 1-Euro adaptive low-pass filter for smooth fingertip tracking without tap lag.
-public final class OneEuroFilter2D {
-    private var minCutoff: Float
-    private var beta: Float
-    private var dCutoff: Float
-    
-    private var prevPoint: CGPoint?
-    private var prevDerivative: CGPoint = .zero
-    private var prevTimestamp: TimeInterval?
-    
+/// 1-Euro adaptive low-pass filter for a scalar signal:
+/// heavy smoothing while the value is still, almost none while it moves fast.
+public final class OneEuroFilter1D {
+    private let minCutoff: Float
+    private let beta: Float
+    private let dCutoff: Float
+
+    private var prevValue: Float?
+    private var prevDerivative: Float = 0.0
+    private var prevTimestamp: TimeInterval = 0.0
+
     public init(minCutoff: Float = 1.8, beta: Float = 0.035, dCutoff: Float = 1.0) {
         self.minCutoff = minCutoff
         self.beta = beta
         self.dCutoff = dCutoff
     }
-    
+
     private func alpha(cutoff: Float, dt: Float) -> Float {
         let tau = 1.0 / (2.0 * Float.pi * max(cutoff, 1e-4))
         return 1.0 / (1.0 + tau / max(dt, 1e-4))
     }
-    
-    public func filter(point: CGPoint, timestamp: TimeInterval) -> CGPoint {
-        guard let pPrev = prevPoint, let tPrev = prevTimestamp else {
-            prevPoint = point
+
+    public func reset() {
+        prevValue = nil
+        prevDerivative = 0.0
+    }
+
+    public func filter(_ value: Float, timestamp: TimeInterval) -> Float {
+        guard let previous = prevValue else {
+            prevValue = value
             prevTimestamp = timestamp
-            return point
+            return value
         }
-        
-        let dt = Float(timestamp - tPrev)
-        if dt <= 1e-5 { return pPrev }
+
+        let dt = Float(timestamp - prevTimestamp)
+        if dt <= 1e-5 { return previous }
         if dt > 0.35 {
-            // Gap in tracking: reset filter
-            prevPoint = point
-            prevDerivative = .zero
+            // Gap in tracking: restart the filter.
+            prevValue = value
+            prevDerivative = 0.0
             prevTimestamp = timestamp
-            return point
+            return value
         }
-        
-        let dx = Float(point.x - pPrev.x) / dt
-        let dy = Float(point.y - pPrev.y) / dt
-        
+
+        let rawDerivative = (value - previous) / dt
         let aD = alpha(cutoff: dCutoff, dt: dt)
-        let dHatX = aD * dx + (1.0 - aD) * Float(prevDerivative.x)
-        let dHatY = aD * dy + (1.0 - aD) * Float(prevDerivative.y)
-        
-        let cutoffX = minCutoff + beta * abs(dHatX)
-        let cutoffY = minCutoff + beta * abs(dHatY)
-        
-        let aX = alpha(cutoff: cutoffX, dt: dt)
-        let aY = alpha(cutoff: cutoffY, dt: dt)
-        
-        let xHat = aX * Float(point.x) + (1.0 - aX) * Float(pPrev.x)
-        let yHat = aY * Float(point.y) + (1.0 - aY) * Float(pPrev.y)
-        
-        let smoothed = CGPoint(x: CGFloat(xHat), y: CGFloat(yHat))
-        prevPoint = smoothed
-        prevDerivative = CGPoint(x: CGFloat(dHatX), y: CGFloat(dHatY))
+        let derivative = aD * rawDerivative + (1.0 - aD) * prevDerivative
+
+        let a = alpha(cutoff: minCutoff + beta * abs(derivative), dt: dt)
+        let smoothed = a * value + (1.0 - a) * previous
+
+        prevValue = smoothed
+        prevDerivative = derivative
         prevTimestamp = timestamp
         return smoothed
+    }
+}
+
+/// 1-Euro filter for a 2D point (two independent scalar filters).
+public final class OneEuroFilter2D {
+    private let xFilter: OneEuroFilter1D
+    private let yFilter: OneEuroFilter1D
+
+    public init(minCutoff: Float = 1.8, beta: Float = 0.035, dCutoff: Float = 1.0) {
+        xFilter = OneEuroFilter1D(minCutoff: minCutoff, beta: beta, dCutoff: dCutoff)
+        yFilter = OneEuroFilter1D(minCutoff: minCutoff, beta: beta, dCutoff: dCutoff)
+    }
+
+    public func filter(point: CGPoint, timestamp: TimeInterval) -> CGPoint {
+        let x = xFilter.filter(Float(point.x), timestamp: timestamp)
+        let y = yFilter.filter(Float(point.y), timestamp: timestamp)
+        return CGPoint(x: CGFloat(x), y: CGFloat(y))
     }
 }

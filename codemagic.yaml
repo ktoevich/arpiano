@@ -5,16 +5,17 @@ workflows:
     instance_type: mac_mini_m1
     environment:
       xcode: latest
-      cocoapods: default
     scripts:
       - name: Build ARPiano unsigned .app
         script: |
+          set -o pipefail
           cd ios_piano
           xcodebuild build \
             -project ARPiano.xcodeproj \
             -scheme ARPiano \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -23,12 +24,11 @@ workflows:
       - name: Package into IPA
         script: |
           cd ios_piano
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/ARPiano.app Payload/
-          zip -r -9 ARPiano.ipa Payload
-          ls -lh ARPiano.ipa
-          # Move to project root for Codemagic artifacts collection
-          cp ARPiano.ipa ../ARPiano.ipa
+          test -f build/Build/Products/Release-iphoneos/ARPiano.app/ARPiano
+          rm -rf build/ipa ../ARPiano.ipa
+          mkdir -p build/ipa/Payload
+          cp -R build/Build/Products/Release-iphoneos/ARPiano.app build/ipa/Payload/
+          (cd build/ipa && zip -qry ../../../ARPiano.ipa Payload)
+          ls -lh ../ARPiano.ipa
     artifacts:
       - ARPiano.ipa
-      - ios_piano/ARPiano.ipa

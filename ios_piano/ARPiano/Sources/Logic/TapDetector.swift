@@ -1,5 +1,4 @@
 import Foundation
-import CoreGraphics
 
 public struct PianoTapEvent {
     public enum EventType {
@@ -12,165 +11,197 @@ public struct PianoTapEvent {
     public let velocity: Float
 }
 
-public struct Finger3DObservation {
+/// One fingertip measurement in keyboard space.
+public struct FingerObservation {
     public let id: String
-    public let u: Float           // [0, 1] normalized horizontal position along keyboard
-    public let v: Float           // [0, 1] normalized vertical position along key length
-    public let heightAboveDesk: Float // Distance in meters (positive = above desk surface)
+    /// [0, 1] position along the keyboard (left → right).
+    public let u: Float
+    /// [0, 1] position along the key length (far edge → player edge).
+    public let v: Float
+    /// Height in meters above the "finger resting on the surface" level
+    /// (≈ 0 when the finger touches the table, positive when lifted).
+    public let height: Float
     public let timestamp: TimeInterval
-    
-    public init(id: String, u: Float, v: Float, heightAboveDesk: Float, timestamp: TimeInterval) {
+
+    public init(id: String, u: Float, v: Float, height: Float, timestamp: TimeInterval) {
         self.id = id
         self.u = u
         self.v = v
-        self.heightAboveDesk = heightAboveDesk
+        self.height = height
         self.timestamp = timestamp
     }
 }
 
-/// Robust 3D height proximity + downward impact strike detector.
-/// Eliminates false phantom triggers in the air and avoids missed strikes.
+/// Converts per-finger height measurements into note on / note off events.
+///
+/// A note starts when a finger comes down to the surface (height ≤ `contactThreshold`)
+/// after having been at least `hysteresis` higher, and ends when the finger rises above
+/// `releaseThreshold`, slides off the key, or disappears from view.
+/// Fingers that are already resting on the surface when first seen never trigger.
 public final class TapDetector {
-    public let keyboard: PianoKeyboardModel
-    public var sensitivity: Float // [0.1 .. 1.0]
-    public var cooldownDuration: TimeInterval
-    
-    // Physical contact threshold in meters (e.g. 0.025 = 2.5 cm from surface)
-    public var contactThresholdMeters: Float = 0.025
-    public var releaseThresholdMeters: Float = 0.038
-    
+    public var keyboard: PianoKeyboardModel
+
+    /// Height (m) below which a finger counts as touching the surface.
+    public var contactThreshold: Float
+    /// Extra height (m) a finger has to travel to re-arm / release.
+    public var hysteresis: Float
+    public var releaseThreshold: Float { contactThreshold + hysteresis }
+
+    /// Minimum time between two presses of the same finger.
+    public var retriggerInterval: TimeInterval = 0.06
+    /// How long a finger may be missing from the camera before its note is released.
+    public var lostFingerGrace: TimeInterval = 0.12
+
     private struct FingerState {
-        var state: String = "IDLE" // "IDLE" or "PRESSED"
-        var activeKey: PianoKey?
-        var prevHeight: Float?
-        var prevTimestamp: TimeInterval?
-        var peakDownVelocity: Float = 0.0
-        var peakTime: TimeInterval = 0.0
-        var lastTapTime: TimeInterval = -10.0
-        var lastSeenTime: TimeInterval = 0.0
+        var pressedKey: PianoKey?
+        var peakHeight: Float
+        var lastHeight: Float
+        var lastTimestamp: TimeInterval
+        var downSpeed: Float = 0.0
+        var lastPressTime: TimeInterval = -10.0
     }
-    
-    private var fingerStates: [String: FingerState] = [:]
-    private var activeKeyHolders: [String: Set<String>] = [:]
-    
-    public init(keyboard: PianoKeyboardModel, sensitivity: Float = 0.65, cooldown: TimeInterval = 0.05) {
+
+    private var fingers: [String: FingerState] = [:]
+    private var holders: [Int: Set<String>] = [:] // midi → finger ids holding the key
+
+    public init(keyboard: PianoKeyboardModel, contactThreshold: Float = 0.008, hysteresis: Float = 0.007) {
         self.keyboard = keyboard
-        self.sensitivity = max(0.1, min(1.0, sensitivity))
-        self.cooldownDuration = cooldown
+        self.contactThreshold = contactThreshold
+        self.hysteresis = hysteresis
     }
-    
+
+    /// Names of the notes currently held by at least one finger.
     public var activeNotes: Set<String> {
-        return Set(activeKeyHolders.filter { !$0.value.isEmpty }.keys)
+        var result = Set<String>()
+        for (midi, ids) in holders where !ids.isEmpty {
+            result.insert(PianoKeyboardModel.noteName(midi: midi))
+        }
+        return result
     }
-    
-    public func update(observations: [Finger3DObservation]) -> [PianoTapEvent] {
+
+    /// Ids of the fingers currently pressing a key.
+    public var pressedFingerIds: Set<String> {
+        var result = Set<String>()
+        for (id, state) in fingers where state.pressedKey != nil {
+            result.insert(id)
+        }
+        return result
+    }
+
+    public func update(observations: [FingerObservation], timestamp: TimeInterval) -> [PianoTapEvent] {
         var events: [PianoTapEvent] = []
-        var seenIds = Set<String>()
-        
-        // Speed threshold: higher sensitivity requires softer tap speed (m/s)
-        let minDownwardSpeed: Float = 0.08 * (1.25 - 0.7 * sensitivity)
-        
+        var seen = Set<String>()
+
         for obs in observations {
-            seenIds.insert(obs.id)
-            var fstate = fingerStates[obs.id] ?? FingerState()
-            let key = keyboard.keyAt(u: obs.u, v: obs.v)
-            
-            // Calculate downward velocity in meters/second (-dh/dt)
-            var downVelocity: Float = 0.0
-            if let prevH = fstate.prevHeight, let prevTs = fstate.prevTimestamp {
-                let dt = Float(obs.timestamp - prevTs)
-                if dt >= 1e-4 && dt <= 0.25 {
-                    downVelocity = (prevH - obs.heightAboveDesk) / dt
+            seen.insert(obs.id)
+
+            var state = fingers[obs.id] ?? FingerState(
+                pressedKey: nil,
+                peakHeight: obs.height,
+                lastHeight: obs.height,
+                lastTimestamp: obs.timestamp
+            )
+
+            let dt = Float(obs.timestamp - state.lastTimestamp)
+            if dt > 0.3 {
+                // Tracking gap: forget motion history so a stale peak cannot fire a note.
+                if let key = state.pressedKey {
+                    release(key: key, fingerId: obs.id, events: &events)
+                    state.pressedKey = nil
                 }
+                state.peakHeight = obs.height
+                state.downSpeed = 0.0
+            } else if dt > 1e-4 {
+                let instantaneous = (state.lastHeight - obs.height) / dt
+                state.downSpeed = max(state.downSpeed * 0.6, instantaneous)
             }
-            
-            // Keep track of peak downward stroke speed
-            if obs.timestamp - fstate.peakTime > 0.16 {
-                fstate.peakDownVelocity *= 0.5
-            }
-            if downVelocity >= fstate.peakDownVelocity {
-                fstate.peakDownVelocity = downVelocity
-                fstate.peakTime = obs.timestamp
-            } else if downVelocity < 0.0 {
-                // Moving upward resets downward momentum
-                fstate.peakDownVelocity = max(0.0, fstate.peakDownVelocity * 0.4)
-            }
-            
-            fstate.prevHeight = obs.heightAboveDesk
-            fstate.prevTimestamp = obs.timestamp
-            fstate.lastSeenTime = obs.timestamp
-            
-            if fstate.state == "IDLE" {
-                // Must be physically close to desk surface (< threshold)
-                let isNearSurface = obs.heightAboveDesk <= contactThresholdMeters
-                // Either downward impact OR firm contact on key surface
-                let hadDownwardStrike = fstate.peakDownVelocity >= minDownwardSpeed
-                let decelerated = downVelocity <= fstate.peakDownVelocity * 0.55 || downVelocity <= 0.05
-                let directContact = obs.heightAboveDesk <= (contactThresholdMeters * 0.6)
-                let cooldownOk = (obs.timestamp - fstate.lastTapTime) >= cooldownDuration
-                
-                if let targetKey = key, isNearSurface && ((hadDownwardStrike && decelerated) || directContact) && cooldownOk {
-                    let vel = computeVelocity(peakSpeed: max(fstate.peakDownVelocity, 0.15))
-                    fstate.state = "PRESSED"
-                    fstate.activeKey = targetKey
-                    fstate.lastTapTime = obs.timestamp
-                    fstate.peakDownVelocity = 0.0
-                    
-                    var holders = activeKeyHolders[targetKey.name] ?? Set<String>()
-                    let wasEmpty = holders.isEmpty
-                    holders.insert(obs.id)
-                    activeKeyHolders[targetKey.name] = holders
-                    
-                    if wasEmpty {
-                        events.append(PianoTapEvent(type: .noteOn, key: targetKey, fingerId: obs.id, velocity: vel))
-                    }
+            state.lastHeight = obs.height
+            state.lastTimestamp = obs.timestamp
+
+            if let key = state.pressedKey {
+                // Small margin so jitter on a key border does not cut the note.
+                let stillOnKey = key.contains(
+                    u: obs.u, v: obs.v,
+                    uMargin: keyboard.whiteKeyU * 0.25, vMargin: 0.08
+                )
+                if obs.height > releaseThreshold || !stillOnKey {
+                    release(key: key, fingerId: obs.id, events: &events)
+                    state.pressedKey = nil
+                    state.peakHeight = obs.height
                 }
             } else {
-                // In PRESSED state: release if lifted above surface or moved off key
-                let liftedAboveDesk = obs.heightAboveDesk > releaseThresholdMeters
-                let movingUpFast = downVelocity < -0.12
-                let offKey = (key?.name != fstate.activeKey?.name)
-                
-                if liftedAboveDesk || movingUpFast || offKey {
-                    if let releasedKey = fstate.activeKey {
-                        var holders = activeKeyHolders[releasedKey.name] ?? Set<String>()
-                        holders.remove(obs.id)
-                        activeKeyHolders[releasedKey.name] = holders
-                        if holders.isEmpty {
-                            events.append(PianoTapEvent(type: .noteOff, key: releasedKey, fingerId: obs.id, velocity: 0.0))
+                state.peakHeight = max(state.peakHeight, obs.height)
+
+                if obs.height <= contactThreshold {
+                    let travelled = state.peakHeight - obs.height
+                    let rested = (obs.timestamp - state.lastPressTime) >= retriggerInterval
+                    if travelled >= hysteresis, rested, let key = keyboard.keyAt(u: obs.u, v: obs.v) {
+                        var ids = holders[key.midiNote] ?? Set<String>()
+                        let wasEmpty = ids.isEmpty
+                        ids.insert(obs.id)
+                        holders[key.midiNote] = ids
+                        if wasEmpty {
+                            events.append(PianoTapEvent(
+                                type: .noteOn,
+                                key: key,
+                                fingerId: obs.id,
+                                velocity: Self.velocity(forDownSpeed: state.downSpeed)
+                            ))
                         }
+                        state.pressedKey = key
+                        state.lastPressTime = obs.timestamp
                     }
-                    fstate.state = "IDLE"
-                    fstate.activeKey = nil
+                    // The downstroke is consumed whether or not it produced a note.
+                    state.peakHeight = obs.height
+                    state.downSpeed = 0.0
                 }
             }
-            
-            fingerStates[obs.id] = fstate
+
+            fingers[obs.id] = state
         }
-        
-        // Release notes for fingers that left camera view
-        for (fid, var fstate) in fingerStates {
-            if !seenIds.contains(fid) {
-                if fstate.state == "PRESSED", let note = fstate.activeKey {
-                    var holders = activeKeyHolders[note.name] ?? Set<String>()
-                    holders.remove(fid)
-                    activeKeyHolders[note.name] = holders
-                    if holders.isEmpty {
-                        events.append(PianoTapEvent(type: .noteOff, key: note, fingerId: fid, velocity: 0.0))
-                    }
-                    fstate.state = "IDLE"
-                    fstate.activeKey = nil
-                    fingerStates[fid] = fstate
+
+        // Fingers that left the camera view (or the keyboard area).
+        for id in Array(fingers.keys) where !seen.contains(id) {
+            guard let state = fingers[id] else { continue }
+            if timestamp - state.lastTimestamp > lostFingerGrace {
+                if let key = state.pressedKey {
+                    release(key: key, fingerId: id, events: &events)
                 }
+                fingers[id] = nil
             }
         }
-        
+
         return events
     }
-    
-    private func computeVelocity(peakSpeed: Float) -> Float {
-        // Map 0.1 m/s .. 0.8 m/s to MIDI velocity [0.3 .. 1.0]
-        let ratio = (peakSpeed - 0.1) / 0.7
+
+    /// Releases every held note and forgets all finger history.
+    public func releaseAll() -> [PianoTapEvent] {
+        var events: [PianoTapEvent] = []
+        for (id, state) in fingers {
+            if let key = state.pressedKey {
+                release(key: key, fingerId: id, events: &events)
+            }
+        }
+        fingers.removeAll()
+        holders.removeAll()
+        return events
+    }
+
+    private func release(key: PianoKey, fingerId: String, events: inout [PianoTapEvent]) {
+        var ids = holders[key.midiNote] ?? Set<String>()
+        guard ids.contains(fingerId) else { return }
+        ids.remove(fingerId)
+        if ids.isEmpty {
+            holders[key.midiNote] = nil
+            events.append(PianoTapEvent(type: .noteOff, key: key, fingerId: fingerId, velocity: 0.0))
+        } else {
+            holders[key.midiNote] = ids
+        }
+    }
+
+    /// Maps the downward finger speed (m/s) to a note velocity in [0.35, 1.0].
+    private static func velocity(forDownSpeed speed: Float) -> Float {
+        let ratio = (speed - 0.05) / 0.45
         return max(0.35, min(1.0, 0.35 + 0.65 * ratio))
     }
 }

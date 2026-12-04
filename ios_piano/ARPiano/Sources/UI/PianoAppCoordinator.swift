@@ -5,242 +5,595 @@ import ARKit
 import RealityKit
 import UIKit
 
-/// Central App Coordinator connecting ARKit, Vision Hand Tracking, Tap Detector, and AudioEngine.
-public final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
-    @Published public var currentPreset: KeyboardLayoutPreset = .keys49
-    @Published public var keyboardScaleCm: Float = 68.0
-    @Published public var trackedFingertips: [TrackedFingertip] = []
-    @Published public var isMovingPiano: Bool = false   // true = pan gesture moves piano
+/// A fingertip marker drawn over the camera image.
+struct FingerDot: Identifiable {
+    enum Level {
+        case away      // not over the keyboard / no depth
+        case hovering  // over the keyboard, lifted
+        case near      // close to the surface
+        case pressed   // holding a key
+    }
+    let id: String
+    /// View-normalized position (0…1, origin top-left).
+    let point: CGPoint
+    let level: Level
+    /// Height above the calibrated touch level, millimetres.
+    let heightMM: Int?
+}
 
-    public var audio = AudioEngine()
-    public var surfaceManager = ARSurfaceManager()
-    public var handTracker = VisionHandPoseTracker()
-    public var trainer = MelodyTrainerModel()
+/// Published separately from the coordinator so 60 Hz marker updates
+/// redraw only the overlay, not the whole UI.
+final class FingerOverlayModel: ObservableObject {
+    @Published var dots: [FingerDot] = []
+}
 
-    public var keyboardModel: PianoKeyboardModel
-    public var tapDetector: TapDetector
+/// Persistent user settings.
+private enum Store {
+    static let defaults = UserDefaults.standard
 
-    // Frame processing throttle
-    private var isProcessingFrame = false
-    private let processingQueue = DispatchQueue(label: "com.arpiano.visionQueue", qos: .userInteractive)
-    private var frameCounter: Int = 0
-
-    public override init() {
-        let model = PianoKeyboardModel(preset: .keys49)
-        self.keyboardModel = model
-        self.tapDetector = TapDetector(keyboard: model, sensitivity: 0.65)
-        super.init()
-        surfaceManager.attachPiano(model: model, physicalWidth: 0.68)
-        surfaceManager.arView.session.delegate = self
+    static func float(_ key: String, _ fallback: Float) -> Float {
+        return defaults.object(forKey: key) == nil ? fallback : defaults.float(forKey: key)
     }
 
-    // MARK: - Preset / Size
+    static func bool(_ key: String, _ fallback: Bool) -> Bool {
+        return defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
+    }
 
-    public func changePreset(_ preset: KeyboardLayoutPreset) {
-        self.currentPreset = preset
-        self.keyboardScaleCm = preset.defaultWidth * 100.0
-        let newModel = PianoKeyboardModel(preset: preset)
-        self.keyboardModel = newModel
-        self.tapDetector = TapDetector(keyboard: newModel, sensitivity: tapDetector.sensitivity)
-        self.surfaceManager.attachPiano(model: newModel, physicalWidth: preset.defaultWidth)
+    static var preset: KeyboardLayoutPreset {
+        return KeyboardLayoutPreset(rawValue: defaults.string(forKey: "preset") ?? "") ?? .keys25
+    }
+
+    static var timbre: InstrumentTimbre {
+        return InstrumentTimbre(rawValue: defaults.string(forKey: "timbre") ?? "") ?? .grandPiano
+    }
+
+    static var restHeights: [String: Float] {
+        guard let stored = defaults.dictionary(forKey: "restHeights") as? [String: Double] else { return [:] }
+        return stored.mapValues { Float($0) }
+    }
+}
+
+/// Connects ARKit, hand tracking, tap detection, audio and the UI.
+/// Everything here runs on the main thread except the Vision/LiDAR work on `visionQueue`.
+final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
+
+    // MARK: Published state
+
+    @Published private(set) var placement: PlacementState = .searching
+    @Published private(set) var statusText: String = "Запуск камеры…"
+    @Published private(set) var statusIsGood: Bool = false
+    @Published private(set) var widthCm: Float = 0.0
+    @Published private(set) var calibrationText: String?
+    @Published private(set) var isCalibrated: Bool = false
+
+    @Published var preset: KeyboardLayoutPreset = Store.preset {
+        didSet {
+            guard preset != oldValue else { return }
+            Store.defaults.set(preset.rawValue, forKey: "preset")
+            rebuildKeyboard()
+        }
+    }
+
+    @Published var keyOpacity: Float = Store.float("keyOpacity", 0.6) {
+        didSet {
+            Store.defaults.set(keyOpacity, forKey: "keyOpacity")
+            surface.board?.setOpacity(keyOpacity)
+        }
+    }
+
+    /// How close (mm above the resting level) a finger must come to count as a touch.
+    @Published var touchThresholdMM: Float = Store.float("touchThresholdMM", 8.0) {
+        didSet {
+            Store.defaults.set(touchThresholdMM, forKey: "touchThresholdMM")
+            tapDetector.contactThreshold = touchThresholdMM / 1000.0
+        }
+    }
+
+    @Published var showFingers: Bool = Store.bool("showFingers", true) {
+        didSet {
+            Store.defaults.set(showFingers, forKey: "showFingers")
+            if !showFingers { overlay.dots = [] }
+        }
+    }
+
+    @Published var showHeights: Bool = Store.bool("showHeights", false) {
+        didSet { Store.defaults.set(showHeights, forKey: "showHeights") }
+    }
+
+    @Published var handOcclusion: Bool = Store.bool("handOcclusion", true) {
+        didSet {
+            guard handOcclusion != oldValue else { return }
+            Store.defaults.set(handOcclusion, forKey: "handOcclusion")
+            surface.handOcclusion = handOcclusion
+            surface.runSession(reset: false)
+        }
+    }
+
+    @Published var timbre: InstrumentTimbre = Store.timbre {
+        didSet {
+            Store.defaults.set(timbre.rawValue, forKey: "timbre")
+            audio.timbre = timbre
+        }
+    }
+
+    @Published var volume: Float = Store.float("volume", 0.85) {
+        didSet {
+            Store.defaults.set(volume, forKey: "volume")
+            audio.volume = volume
+        }
+    }
+
+    @Published var trainer = MelodyTrainer() {
+        didSet { updateGuideHighlight() }
+    }
+
+    // MARK: Components
+
+    let overlay = FingerOverlayModel()
+    let surface = ARSurfaceManager()
+    private let audio = AudioEngine()
+    private let pipeline = HandTouchPipeline()
+    private var keyboardModel: PianoKeyboardModel
+    private var tapDetector: TapDetector
+
+    private let visionQueue = DispatchQueue(label: "com.arpiano.vision", qos: .userInteractive)
+    private var isProcessingFrame = false
+
+    // MARK: Touch-level state
+
+    /// LiDAR-measured offset (m) of the real surface from the keyboard plane, smoothed.
+    private var surfaceBias: Float = 0.0
+    /// Per-finger height (m) of the finger's upper side while it rests on the surface.
+    private var restHeights: [String: Float] = Store.restHeights
+    private static let defaultFingerRest: Float = 0.011
+    private static let defaultThumbRest: Float = 0.016
+
+    private var trackingProblem: String? = "Запуск камеры…"
+    private var sessionProblem: String?
+
+    private var calibrationRun = 0
+    private var isCollectingCalibration = false
+    private var calibrationSamples: [String: [Float]] = [:]
+
+    private var screenTapNotes = Set<String>()
+    private var observers: [NSObjectProtocol] = []
+
+    // MARK: - Init
+
+    override init() {
+        let model = PianoKeyboardModel(preset: Store.preset)
+        keyboardModel = model
+        tapDetector = TapDetector(
+            keyboard: model,
+            contactThreshold: Store.float("touchThresholdMM", 8.0) / 1000.0,
+            hysteresis: 0.007
+        )
+        super.init()
+
+        isCalibrated = !restHeights.isEmpty
+        audio.timbre = timbre
+        audio.volume = volume
+
+        surface.handOcclusion = handOcclusion
+        surface.setScale(Store.float("scale", 1.0))
+        surface.setBoard(model: model, opacity: keyOpacity)
+        widthCm = surface.widthMeters * 100.0
+
+        surface.arView.session.delegate = self
+        surface.runSession(reset: true)
+
+        observers.append(NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            UIApplication.shared.isIdleTimerDisabled = true
+            self?.audio.resume()
+        })
+
+        updateStatus()
+    }
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    // MARK: - Keyboard setup
+
+    private func rebuildKeyboard() {
+        silenceEverything()
+        let model = PianoKeyboardModel(preset: preset)
+        keyboardModel = model
+        tapDetector.keyboard = model
+        surface.setBoard(model: model, opacity: keyOpacity)
+        widthCm = surface.widthMeters * 100.0
         updateGuideHighlight()
     }
 
-    public func setKeyboardWidthMeters(_ widthMeters: Float) {
-        self.keyboardScaleCm = widthMeters * 100.0
-        surfaceManager.pianoEntity?.updateScale(newWidth: widthMeters)
+    func setWidthCm(_ cm: Float) {
+        guard let board = surface.board, board.baseWidth > 0 else { return }
+        setScale(cm / 100.0 / board.baseWidth)
     }
 
-    // MARK: - Touch
+    func setScale(_ scale: Float) {
+        surface.setScale(scale)
+        Store.defaults.set(surface.scale, forKey: "scale")
+        widthCm = surface.widthMeters * 100.0
+    }
 
-    public func handleScreenTap(at point: CGPoint) {
-        guard let piano = surfaceManager.pianoEntity else {
-            surfaceManager.repositionPianoAtCenter()
-            return
+    var scale: Float { surface.scale }
+
+    var widthRangeCm: ClosedRange<Float> {
+        let base = (surface.board?.baseWidth ?? 0.35) * 100.0
+        return (base * ARSurfaceManager.minScale)...(base * ARSurfaceManager.maxScale)
+    }
+
+    // MARK: - Placement actions
+
+    func placePiano() {
+        guard surface.place() else { return }
+        surfaceBias = 0.0
+        syncPlacement()
+    }
+
+    func movePiano() {
+        cancelCalibration()
+        silenceEverything()
+        surface.beginMove()
+        syncPlacement()
+    }
+
+    func rotatePiano(by radians: Float) {
+        surface.rotate(by: radians)
+    }
+
+    func flipPiano() {
+        silenceEverything()
+        surface.rotate(by: Float.pi)
+    }
+
+    func resetAR() {
+        cancelCalibration()
+        silenceEverything()
+        sessionProblem = nil
+        trackingProblem = "Запуск камеры…"
+        surface.runSession(reset: true)
+        syncPlacement()
+    }
+
+    private func syncPlacement() {
+        let current = surface.state
+        if current != placement {
+            placement = current
+            if current != .placed {
+                overlay.dots = []
+            }
         }
+        updateStatus()
+    }
 
-        // If in move mode, place piano and exit move mode
-        if isMovingPiano {
-            surfaceManager.placePianoAtScreenPoint(point)
-            isMovingPiano = false
-            return
-        }
+    private func updateStatus() {
+        let text: String
+        var good = false
 
-        // 1. RealityKit hit-test on 3D key entities (fastest, most accurate)
-        let hits = surfaceManager.arView.hitTest(point, query: .nearest, mask: .all)
-        for hit in hits {
-            if let key = keyboardModel.keysByName[hit.entity.name] {
-                triggerKeyPlay(key: key, piano: piano)
-                return
+        if let problem = sessionProblem {
+            text = problem
+        } else if let problem = trackingProblem {
+            text = problem
+        } else {
+            switch placement {
+            case .searching:
+                text = "Наведите центр экрана на стол"
+            case .preview:
+                text = "Поверхность найдена — нажмите «Поставить»"
+                good = true
+            case .placed:
+                text = surface.supportsSceneDepth
+                    ? "Играйте пальцами по столу"
+                    : "Нет LiDAR — играйте касаниями по экрану"
+                good = true
             }
         }
 
-        // 2. Fallback: entity(at:)
-        if let entity = surfaceManager.arView.entity(at: point),
-           let key = keyboardModel.keysByName[entity.name] {
-            triggerKeyPlay(key: key, piano: piano)
-            return
-        }
+        if text != statusText { statusText = text }
+        if good != statusIsGood { statusIsGood = good }
+    }
 
-        // 3. Mathematical projection onto desk plane
-        if let anchor = surfaceManager.tableAnchor {
-            let planeT = anchor.transformMatrix(relativeTo: nil)
-            if let worldPos = surfaceManager.arView.unproject(point, ontoPlane: planeT) {
-                let local = piano.convert(position: worldPos, from: nil)
-                let u = (local.x / piano.physicalWidth) + 0.5
-                let v = (local.z / piano.physicalDepth) + 0.5
-                if let key = keyboardModel.keyAt(u: u, v: v) {
-                    triggerKeyPlay(key: key, piano: piano)
-                    return
+    // MARK: - Screen touch
+
+    func handleScreenTap(at point: CGPoint) {
+        switch placement {
+        case .searching:
+            break
+        case .preview:
+            placePiano()
+        case .placed:
+            if let key = surface.key(atScreenPoint: point) {
+                playFromScreen(key)
+            }
+        }
+    }
+
+    private func playFromScreen(_ key: PianoKey) {
+        audio.noteOn(midiNote: key.midiNote, frequency: key.frequency, velocity: 0.8)
+        surface.board?.setPressed(key.name, isPressed: true)
+        screenTapNotes.insert(key.name)
+        advanceTrainer(played: key.name)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self, self.screenTapNotes.remove(key.name) != nil else { return }
+            // Leave the note alone if a real finger is holding the same key by now.
+            guard !self.tapDetector.activeNotes.contains(key.name) else { return }
+            self.audio.noteOff(midiNote: key.midiNote)
+            self.surface.board?.setPressed(key.name, isPressed: false)
+        }
+    }
+
+    private func silenceEverything() {
+        _ = tapDetector.releaseAll()
+        screenTapNotes.removeAll()
+        audio.stopAllNotes()
+        surface.board?.releaseAllKeys()
+        overlay.dots = []
+    }
+
+    private func updateGuideHighlight() {
+        surface.board?.setGuideNote(trainer.targetNote)
+    }
+
+    // MARK: - Touch calibration
+
+    /// Measures how high each finger reads while it simply rests on the table,
+    /// so "touching" is judged relative to that instead of a guessed thickness.
+    func startCalibration() {
+        guard placement == .placed, surface.supportsSceneDepth else { return }
+        calibrationRun += 1
+        let run = calibrationRun
+        isCollectingCalibration = false
+        calibrationSamples.removeAll()
+        handle(tapDetector.releaseAll())
+
+        let steps: [(delay: Double, text: String)] = [
+            (0.0, "Положите пальцы обеих рук на клавиши… 3"),
+            (1.0, "Положите пальцы обеих рук на клавиши… 2"),
+            (2.0, "Положите пальцы обеих рук на клавиши… 1"),
+            (3.0, "Не двигайтесь — измеряю…")
+        ]
+        for step in steps {
+            DispatchQueue.main.asyncAfter(deadline: .now() + step.delay) { [weak self] in
+                guard let self = self, self.calibrationRun == run else { return }
+                self.calibrationText = step.text
+                if step.delay >= 3.0 {
+                    self.isCollectingCalibration = true
                 }
             }
         }
-
-        // 4. Tap outside keys — reposition piano (also acts as "place here" on first tap)
-        surfaceManager.placePianoAtScreenPoint(point)
-    }
-
-    public func handlePanDrag(at point: CGPoint, state: UIGestureRecognizer.State) {
-        // Always allow panning to move piano when isMovingPiano, or on long hold
-        guard isMovingPiano else { return }
-        if state == .began || state == .changed {
-            surfaceManager.placePianoAtScreenPoint(point)
-        } else if state == .ended {
-            isMovingPiano = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
+            guard let self = self, self.calibrationRun == run else { return }
+            self.finishCalibration(run: run)
         }
     }
 
-    private func triggerKeyPlay(key: PianoKey, piano: PianoEntity) {
-        audio.noteOn(midiNote: key.midiNote, frequency: key.frequency, velocity: 0.85)
-        piano.setKeyPressed(key.name, isPressed: true)
-        _ = trainer.onNotePlayed(key.name)
-        updateGuideHighlight()
+    private func finishCalibration(run: Int) {
+        isCollectingCalibration = false
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-            self?.audio.noteOff(midiNote: key.midiNote)
-            self?.surfaceManager.pianoEntity?.setKeyPressed(key.name, isPressed: false)
+        var measured = 0
+        for (id, samples) in calibrationSamples where samples.count >= 10 {
+            let sorted = samples.sorted()
+            let median = sorted[sorted.count / 2]
+            restHeights[id] = max(0.0, min(0.04, median))
+            measured += 1
         }
-    }
+        calibrationSamples.removeAll()
 
-    // MARK: - Guide Highlight
-
-    func updateGuideHighlight() {
-        if trainer.isEnabled {
-            surfaceManager.pianoEntity?.highlightGuideKey(trainer.targetNote)
+        if measured > 0 {
+            Store.defaults.set(restHeights.mapValues { Double($0) }, forKey: "restHeights")
+            isCalibrated = true
+            calibrationText = "Готово: откалибровано пальцев — \(measured)"
         } else {
-            surfaceManager.pianoEntity?.highlightGuideKey(nil)
+            calibrationText = "Пальцы не найдены. Держите руки на клавишах в кадре."
         }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self, self.calibrationRun == run else { return }
+            self.calibrationText = nil
+        }
+    }
+
+    func resetCalibration() {
+        cancelCalibration()
+        restHeights.removeAll()
+        Store.defaults.removeObject(forKey: "restHeights")
+        isCalibrated = false
+    }
+
+    private func cancelCalibration() {
+        calibrationRun += 1
+        isCollectingCalibration = false
+        calibrationSamples.removeAll()
+        calibrationText = nil
     }
 
     // MARK: - ARSessionDelegate
 
-    public func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
-        DispatchQueue.main.async { [weak self] in
-            switch camera.trackingState {
-            case .normal:
-                self?.surfaceManager.trackingStatus = "Tracking OK – tap the desk"
-            case .limited(let reason):
-                switch reason {
-                case .initializing:
-                    self?.surfaceManager.trackingStatus = "Initializing…"
-                case .relocalizing:
-                    self?.surfaceManager.trackingStatus = "Relocalizing…"
-                case .insufficientFeatures:
-                    self?.surfaceManager.trackingStatus = "Move camera over desk (needs texture)"
-                case .excessiveMotion:
-                    self?.surfaceManager.trackingStatus = "Move more slowly"
-                @unknown default:
-                    self?.surfaceManager.trackingStatus = "Limited tracking"
-                }
-            case .notAvailable:
-                self?.surfaceManager.trackingStatus = "AR not available"
-            }
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        surface.updatePreview(frame: frame)
+        if surface.state != placement {
+            syncPlacement()
         }
-    }
 
-    public func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        frameCounter += 1
-        guard !isProcessingFrame, frameCounter % 2 == 0 else { return }
+        // Hand tracking only matters once the piano is on the table.
+        guard placement == .placed, !isProcessingFrame else { return }
+
+        let view = surface.arView
+        let viewport = view.bounds.size
+        guard viewport.width > 0, viewport.height > 0 else { return }
+        let interfaceOrientation = view.window?.windowScene?.interfaceOrientation ?? .landscapeRight
+
+        let imageOrientation: CGImagePropertyOrientation
+        switch interfaceOrientation {
+        case .landscapeLeft: imageOrientation = .down
+        case .portrait: imageOrientation = .right
+        case .portraitUpsideDown: imageOrientation = .left
+        default: imageOrientation = .up
+        }
+
+        let input = HandFrameInput(
+            pixelBuffer: frame.capturedImage,
+            depth: DepthSampler(frame: frame),
+            orientation: imageOrientation,
+            timestamp: frame.timestamp,
+            piano: surface.pianoFrame
+        )
+        let displayTransform = frame.displayTransform(for: interfaceOrientation, viewportSize: viewport)
+
         isProcessingFrame = true
-
-        let viewBounds = surfaceManager.arView.bounds
-        let timestamp = frame.timestamp
-
-        // Capture current orientation on main thread before async
-        let orientation = UIApplication.shared.windows.first?.windowScene?.interfaceOrientation ?? .portrait
-
-        processingQueue.async { [weak self] in
-            guard let self else { return }
-            defer { self.isProcessingFrame = false }
-
-            let tips = self.handTracker.processFrame(frame: frame, viewBounds: viewBounds, orientation: orientation)
+        visionQueue.async { [weak self] in
+            guard let self = self else { return }
+            let result = self.pipeline.process(input)
             DispatchQueue.main.async {
-                self.trackedFingertips = tips
-                self.processFingertips3D(tips: tips, timestamp: timestamp)
+                self.isProcessingFrame = false
+                self.apply(result, displayTransform: displayTransform)
             }
         }
     }
 
-    // MARK: - Hand Tracking → Key Events
+    func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
+        switch camera.trackingState {
+        case .normal:
+            trackingProblem = nil
+        case .notAvailable:
+            trackingProblem = "AR-трекинг недоступен"
+        case .limited(let reason):
+            switch reason {
+            case .initializing:
+                trackingProblem = "Инициализация — медленно поводите телефоном"
+            case .relocalizing:
+                trackingProblem = "Восстановление позиции — покажите камере стол"
+            case .insufficientFeatures:
+                trackingProblem = "Мало деталей или света в кадре"
+            case .excessiveMotion:
+                trackingProblem = "Слишком быстрое движение"
+            @unknown default:
+                trackingProblem = "Трекинг ограничен"
+            }
+        }
+        updateStatus()
+    }
 
-    private func processFingertips3D(tips: [TrackedFingertip], timestamp: TimeInterval) {
-        guard let piano = surfaceManager.pianoEntity,
-              let anchor = surfaceManager.tableAnchor else { return }
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        silenceEverything()
+        if let arError = error as? ARError, arError.code == .cameraUnauthorized {
+            sessionProblem = "Нет доступа к камере — разрешите в Настройках iOS"
+        } else {
+            sessionProblem = "Ошибка AR: \(error.localizedDescription)"
+        }
+        updateStatus()
+    }
 
-        let deskT = anchor.transformMatrix(relativeTo: nil)
-        let deskPos = SIMD3<Float>(deskT.columns.3.x, deskT.columns.3.y, deskT.columns.3.z)
-        let deskNormal = normalize(SIMD3<Float>(deskT.columns.1.x, deskT.columns.1.y, deskT.columns.1.z))
-        let arView = surfaceManager.arView
+    func sessionWasInterrupted(_ session: ARSession) {
+        silenceEverything()
+        sessionProblem = "Камера приостановлена"
+        updateStatus()
+    }
 
-        var observations: [Finger3DObservation] = []
+    func sessionInterruptionEnded(_ session: ARSession) {
+        sessionProblem = nil
+        updateStatus()
+    }
 
-        for tip in tips {
-            let screenPt = CGPoint(
-                x: tip.normalizedPoint.x * arView.bounds.width,
-                y: tip.normalizedPoint.y * arView.bounds.height
-            )
+    func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool {
+        // Lets the piano come back to the same spot on the table after an interruption.
+        return true
+    }
 
-            var worldPos: SIMD3<Float>?
+    // MARK: - Hand results → notes
 
-            // Try unproject onto desk plane first
-            if let p = arView.unproject(screenPt, ontoPlane: deskT) {
-                worldPos = p
-            } else if let hit = arView.raycast(from: screenPt, allowing: .existingPlaneGeometry, alignment: .horizontal).first {
-                worldPos = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
-            } else if let hit = arView.raycast(from: screenPt, allowing: .estimatedPlane, alignment: .horizontal).first {
-                worldPos = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
+    private func apply(_ result: HandFrameResult, displayTransform: CGAffineTransform) {
+        guard placement == .placed else { return }
+
+        // Keep the piano exactly on the real surface: follow the LiDAR-measured offset slowly.
+        if let residual = result.surfaceResidual {
+            surfaceBias += (residual - surfaceBias) * 0.15
+            if abs(surfaceBias) > 0.002 {
+                let step = surfaceBias * 0.08
+                surface.nudgeHeight(by: step)
+                surfaceBias -= step
+            }
+        }
+
+        var observations: [FingerObservation] = []
+        var effectiveHeights: [String: Float] = [:]
+
+        for finger in result.fingers {
+            guard let height = finger.height, let u = finger.u, let v = finger.v else { continue }
+            let aboveSurface = height - surfaceBias
+
+            if isCollectingCalibration, u >= 0.0, u <= 1.0, v >= -0.1, v <= 1.1 {
+                calibrationSamples[finger.id, default: []].append(aboveSurface)
             }
 
-            guard let pos = worldPos else { continue }
+            let rest = restHeights[finger.id]
+                ?? (finger.isThumb ? Self.defaultThumbRest : Self.defaultFingerRest)
+            let effective = aboveSurface - rest
+            effectiveHeights[finger.id] = effective
 
-            let local = piano.convert(position: pos, from: nil)
-            let u = (local.x / piano.physicalWidth) + 0.5
-            let v = (local.z / piano.physicalDepth) + 0.5
-            let height = max(0, dot(pos - deskPos, deskNormal))
-
-            // Extend keyboard area bounds slightly for edge keys
-            if u >= -0.1 && u <= 1.1 && v >= -0.1 && v <= 1.1 {
-                observations.append(Finger3DObservation(
-                    id: tip.id,
-                    u: max(0, min(1, u)),
-                    v: max(0, min(1, v)),
-                    heightAboveDesk: height,
-                    timestamp: timestamp
+            if u >= 0.0, u <= 1.0, v >= 0.0, v <= 1.0 {
+                observations.append(FingerObservation(
+                    id: finger.id, u: u, v: v, height: effective, timestamp: result.timestamp
                 ))
             }
         }
 
-        let events = tapDetector.update(observations: observations)
+        // No notes while the user is holding still for calibration.
+        let events = calibrationText != nil
+            ? tapDetector.releaseAll()
+            : tapDetector.update(observations: observations, timestamp: result.timestamp)
+        handle(events)
+
+        guard showFingers else { return }
+        let pressed = tapDetector.pressedFingerIds
+        let nearLevel = tapDetector.releaseThreshold
+        overlay.dots = result.fingers.map { finger in
+            let screen = finger.imagePoint.applying(displayTransform)
+            let effective = effectiveHeights[finger.id]
+
+            let level: FingerDot.Level
+            if pressed.contains(finger.id) {
+                level = .pressed
+            } else if let effective = effective {
+                level = effective <= nearLevel ? .near : .hovering
+            } else {
+                level = .away
+            }
+            return FingerDot(
+                id: finger.id,
+                point: screen,
+                level: level,
+                heightMM: effective.map { Int(($0 * 1000.0).rounded()) }
+            )
+        }
+    }
+
+    /// Plays / stops notes for detector events.
+    private func handle(_ events: [PianoTapEvent]) {
         for event in events {
             switch event.type {
             case .noteOn:
                 audio.noteOn(midiNote: event.key.midiNote, frequency: event.key.frequency, velocity: event.velocity)
-                piano.setKeyPressed(event.key.name, isPressed: true)
-                if trainer.onNotePlayed(event.key.name) { updateGuideHighlight() }
+                surface.board?.setPressed(event.key.name, isPressed: true)
+                advanceTrainer(played: event.key.name)
             case .noteOff:
                 audio.noteOff(midiNote: event.key.midiNote)
-                piano.setKeyPressed(event.key.name, isPressed: false)
+                surface.board?.setPressed(event.key.name, isPressed: false)
             }
         }
+    }
+
+    /// Touches the published trainer only when the expected note was hit,
+    /// so ordinary playing does not re-render the UI on every note.
+    private func advanceTrainer(played noteName: String) {
+        guard trainer.targetNote == noteName else { return }
+        _ = trainer.onNotePlayed(noteName)
     }
 }

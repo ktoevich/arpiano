@@ -8,32 +8,70 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-release-ipa:
-    name: Build & Release IPA
-    runs-on: ubuntu-latest
+  logic-tests:
+    name: Logic unit tests
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Swift package tests
+        working-directory: ios_piano
+        run: swift test
+
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-15
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Package Release IPA
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build ARPiano.app (unsigned)
         working-directory: ios_piano
         run: |
-          mkdir -p Payload/ARPiano.app
-          cp Resources/Info.plist Payload/ARPiano.app/
-          zip -r -9 ARPiano.ipa Payload
-          ls -lh ARPiano.ipa
+          set -o pipefail
+          xcodebuild build \
+            -project ARPiano.xcodeproj \
+            -scheme ARPiano \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
 
-      - name: Create Release with gh CLI
+      - name: Package IPA
+        run: |
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/ARPiano.app"
+          test -f "$APP/ARPiano"   # fail loudly if the binary is missing
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "$GITHUB_WORKSPACE/ARPiano.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/ARPiano.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARPiano-IPA
+          path: ARPiano.ipa
+          if-no-files-found: error
+
+      - name: Publish to the "latest" release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          gh release create v1.0.1 ios_piano/ARPiano.ipa \
-            --title "AR Piano iOS Package v1.0.1" \
-            --notes "Compiled AR Piano iOS distribution bundle (.ipa)" \
-            --target main || gh release upload v1.0.1 ios_piano/ARPiano.ipa --clobber
+          gh release view latest >/dev/null 2>&1 || \
+            gh release create latest \
+              --title "AR Piano – latest build" \
+              --notes "Unsigned IPA built automatically from the newest commit. Sign it on install (Sideloadly / AltStore)." \
+              --prerelease \
+              --target "$GITHUB_SHA"
+          gh release upload latest ARPiano.ipa --clobber

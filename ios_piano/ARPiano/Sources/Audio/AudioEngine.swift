@@ -1,210 +1,358 @@
 import Foundation
 import AVFoundation
-import AudioToolbox
 
 public enum InstrumentTimbre: String, CaseIterable, Identifiable {
-    case grandPiano = "Grand Piano"
-    case electricPiano = "Electric Piano"
-    case warmSynth = "Warm Synth"
-    
+    case grandPiano
+    case electricPiano
+    case warmSynth
+
     public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .grandPiano: return "Рояль"
+        case .electricPiano: return "Электропиано"
+        case .warmSynth: return "Синтезатор"
+        }
+    }
 }
 
-/// Ultra-low latency polyphonic audio engine built on AVAudioEngine and AVAudioSourceNode.
-public final class AudioEngine: ObservableObject {
-    @Published public var currentTimbre: InstrumentTimbre = .grandPiano
-    @Published public var masterVolume: Float = 0.85
-    
+/// Low-latency polyphonic synthesizer built on AVAudioEngine + AVAudioSourceNode.
+///
+/// All voice state lives in a fixed pool guarded by a lock that is only ever held
+/// for a few microseconds, so the render thread never allocates.
+public final class AudioEngine {
+    private static let maxVoices = 24
+
+    private struct Voice {
+        var active = false
+        var midi = 0
+        var order: UInt64 = 0
+        var timbre: InstrumentTimbre = .grandPiano
+        var gainL: Float = 0.0
+        var gainR: Float = 0.0
+        var phase = SIMD4<Float>(repeating: 0.0)
+        var increment = SIMD4<Float>(repeating: 0.0)
+        var amplitude = SIMD4<Float>(repeating: 0.0)
+        var envelope = SIMD4<Float>(repeating: 1.0)
+        var decay = SIMD4<Float>(repeating: 1.0)
+        var attack: Float = 0.0
+        var releasing = false
+        var releaseGain: Float = 1.0
+    }
+
     private let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
-    
-    // Polyphonic active voice state
-    private struct ActiveVoice {
-        let midiNote: Int
-        let frequency: Float
-        var velocity: Float
-        var phase: Float
-        var fmPhase: Float
-        var sampleCount: UInt64
-        var isReleasing: Bool
-        var releaseProgress: Float
+    private var observers: [NSObjectProtocol] = []
+
+    private let lock = NSLock()
+    // Everything below is guarded by `lock`.
+    private var voices = [Voice](repeating: Voice(), count: AudioEngine.maxVoices)
+    private var sampleRate: Float = 48_000.0
+    private var currentTimbre: InstrumentTimbre = .grandPiano
+    private var masterVolume: Float = 0.85
+    private var noteCounter: UInt64 = 0
+
+    public var timbre: InstrumentTimbre {
+        get { lock.lock(); defer { lock.unlock() }; return currentTimbre }
+        set { lock.lock(); currentTimbre = newValue; lock.unlock() }
     }
-    
-    private let sampleRate: Double = 44100.0
-    private var voices: [Int: ActiveVoice] = [:]
-    private let voiceLock = NSLock()
-    
+
+    public var volume: Float {
+        get { lock.lock(); defer { lock.unlock() }; return masterVolume }
+        set { lock.lock(); masterVolume = max(0.0, min(1.0, newValue)); lock.unlock() }
+    }
+
     public init() {
-        configureAudioSession()
-        setupEngine()
+        configureSession()
+        buildGraph()
+        registerObservers()
     }
-    
-    private func configureAudioSession() {
-        #if os(iOS)
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    // MARK: - Setup
+
+    private func configureSession() {
+        let session = AVAudioSession.sharedInstance()
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .measurement, options: [.mixWithOthers])
-            // Set hardware buffer duration to ~5.8ms for low latency
-            try session.setPreferredIOBufferDuration(0.0058)
-            try session.setPreferredSampleRate(sampleRate)
+            // .playback keeps sound on with the silent switch; mixWithOthers lets you play along with music.
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setPreferredIOBufferDuration(0.005)
             try session.setActive(true)
         } catch {
-            print("AudioEngine: Session setup error: \(error.localizedDescription)")
+            print("AudioEngine: session setup failed: \(error.localizedDescription)")
         }
-        #endif
     }
-    
-    private func setupEngine() {
-        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
-        
-        sourceNode = AVAudioSourceNode { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
-            guard let self = self else { return noErr }
-            let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            guard let leftPtr = ablPointer[0].mData?.assumingMemoryBound(to: Float.self),
-                  let rightPtr = ablPointer[1].mData?.assumingMemoryBound(to: Float.self) else {
+
+    private func buildGraph() {
+        if let old = sourceNode {
+            engine.disconnectNodeOutput(old)
+            engine.detach(old)
+            sourceNode = nil
+        }
+
+        let hardwareRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let rate = hardwareRate > 0 ? hardwareRate : 48_000.0
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2) else { return }
+
+        lock.lock()
+        sampleRate = Float(rate)
+        for index in voices.indices { voices[index].active = false }
+        lock.unlock()
+
+        let node = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let frames = Int(frameCount)
+            guard buffers.count > 0,
+                  let left = buffers[0].mData?.assumingMemoryBound(to: Float.self) else {
                 return noErr
             }
-            
-            // Clear buffer
-            for i in 0..<Int(frameCount) {
-                leftPtr[i] = 0.0
-                rightPtr[i] = 0.0
+            let right: UnsafeMutablePointer<Float>? = buffers.count > 1
+                ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
+                : nil
+
+            for frame in 0..<frames {
+                left[frame] = 0.0
             }
-            
-            self.renderAudio(left: leftPtr, right: rightPtr, frameCount: Int(frameCount))
+            if let right = right {
+                for frame in 0..<frames {
+                    right[frame] = 0.0
+                }
+            }
+
+            self?.render(left: left, right: right, frames: frames)
             return noErr
         }
-        
-        guard let sourceNode = sourceNode else { return }
-        engine.attach(sourceNode)
-        engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
-        
+
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        sourceNode = node
+        startEngine()
+    }
+
+    private func startEngine() {
+        guard !engine.isRunning else { return }
+        engine.prepare()
         do {
             try engine.start()
         } catch {
-            print("AudioEngine: Failed to start AVAudioEngine: \(error.localizedDescription)")
+            print("AudioEngine: failed to start: \(error.localizedDescription)")
         }
     }
-    
-    private func renderAudio(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frameCount: Int) {
-        voiceLock.lock()
-        defer { voiceLock.unlock() }
-        
-        if voices.isEmpty { return }
-        
-        let dt = Float(1.0 / sampleRate)
-        let twoPi = Float.pi * 2.0
-        let timbre = self.currentTimbre
-        let vol = self.masterVolume
-        
-        var finishedVoices: [Int] = []
-        
-        for (midi, var voice) in voices {
-            let freq = voice.frequency
-            let pan = max(-0.8, min(0.8, (Float(midi - 60) / 24.0))) // Stereo spread
-            let leftGain = sqrt(0.5 * (1.0 - pan)) * voice.velocity * vol
-            let rightGain = sqrt(0.5 * (1.0 + pan)) * voice.velocity * vol
-            
-            for frame in 0..<frameCount {
-                let t = Float(voice.sampleCount) * dt
-                var sample: Float = 0.0
-                
-                switch timbre {
-                case .electricPiano:
-                    // FM Electric Piano: Carrier + Modulator + Tremolo
-                    let env = exp(-t * 2.5)
-                    let modEnv = exp(-t * 12.0)
-                    let mod = 1.3 * modEnv * sin(voice.fmPhase)
-                    sample = 0.75 * env * sin(voice.phase + 0.3 * mod)
-                    sample += 0.2 * exp(-t * 3.5) * sin(voice.phase * 2.0)
-                    voice.fmPhase += freq * 7.0 * twoPi * dt
-                    if voice.fmPhase > twoPi { voice.fmPhase -= twoPi }
-                    
-                case .warmSynth:
-                    // Detuned Dual Oscillator + Sub
-                    let env = exp(-t * 1.5)
-                    let osc1 = sin(voice.phase * 0.997)
-                    let osc2 = sin(voice.phase * 1.003)
-                    let sub = 0.25 * sin(voice.phase * 0.5)
-                    sample = (0.45 * (osc1 + osc2) + sub) * env
-                    
-                case .grandPiano:
-                    // Grand Piano: Harmonics with inharmonicity + hammer strike
-                    let decayRate = 1.8 + max(0.0, (freq - 261.63) / 440.0) * 1.5
-                    let env1 = exp(-t * decayRate)
-                    let env2 = exp(-t * decayRate * 1.6)
-                    let env3 = exp(-t * decayRate * 2.4)
-                    let env4 = exp(-t * decayRate * 3.5)
-                    
-                    sample = 0.55 * env1 * sin(voice.phase)
-                    sample += 0.28 * env2 * sin(voice.phase * 2.001)
-                    sample += 0.14 * env3 * sin(voice.phase * 3.003)
-                    sample += 0.06 * env4 * sin(voice.phase * 4.006)
-                    
-                    // Hammer strike transient (< 15ms)
-                    if t < 0.015 {
-                        let hammer = (1.0 - t / 0.015) * 0.25 * sin(voice.phase * 6.0)
-                        sample += hammer
-                    }
-                }
-                
-                // Release fade-out
-                if voice.isReleasing {
-                    let releaseGain = max(0.0, 1.0 - voice.releaseProgress)
-                    sample *= releaseGain
-                    voice.releaseProgress += dt / 0.18 // ~180ms smooth release
-                    if voice.releaseProgress >= 1.0 {
-                        finishedVoices.append(midi)
-                        break
-                    }
-                }
-                
-                left[frame] += sample * leftGain
-                right[frame] += sample * rightGain
-                
-                voice.phase += freq * twoPi * dt
-                if voice.phase > twoPi { voice.phase -= twoPi }
-                voice.sampleCount += 1
+
+    private func registerObservers() {
+        let center = NotificationCenter.default
+
+        // Route / sample-rate change (headphones plugged in, AirPods connected…).
+        observers.append(center.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            self?.buildGraph()
+        })
+
+        // Phone call, Siri, alarm…
+        observers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .ended {
+                self?.resume()
             }
-            
-            voices[midi] = voice
-        }
-        
-        for midi in finishedVoices {
-            voices.removeValue(forKey: midi)
-        }
+        })
     }
-    
+
+    /// Makes sure the engine is running (call when the app becomes active again).
+    public func resume() {
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            print("AudioEngine: could not reactivate session: \(error.localizedDescription)")
+        }
+        startEngine()
+    }
+
+    // MARK: - Notes
+
     public func noteOn(midiNote: Int, frequency: Float, velocity: Float = 0.8) {
-        voiceLock.lock()
-        defer { voiceLock.unlock() }
-        
-        let clampedVel = max(0.2, min(1.0, velocity))
-        voices[midiNote] = ActiveVoice(
-            midiNote: midiNote,
-            frequency: frequency,
-            velocity: clampedVel,
-            phase: 0.0,
-            fmPhase: 0.0,
-            sampleCount: 0,
-            isReleasing: false,
-            releaseProgress: 0.0
-        )
+        if !engine.isRunning {
+            startEngine()
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        // Re-striking a sounding key: fade the old voice out instead of cutting it (no click).
+        for index in voices.indices where voices[index].active && voices[index].midi == midiNote {
+            voices[index].releasing = true
+        }
+
+        // First free voice, otherwise steal the oldest one.
+        var slot = 0
+        var oldest = UInt64.max
+        for index in voices.indices {
+            if !voices[index].active {
+                slot = index
+                break
+            }
+            if voices[index].order < oldest {
+                oldest = voices[index].order
+                slot = index
+            }
+        }
+
+        noteCounter += 1
+        let rate = sampleRate
+        let omega = 2.0 * Float.pi * frequency / rate
+        let nyquistLimit = rate * 0.45
+
+        var voice = Voice()
+        voice.active = true
+        voice.midi = midiNote
+        voice.order = noteCounter
+        voice.timbre = currentTimbre
+
+        let clamped = max(0.0, min(1.0, velocity))
+        let gain = 0.25 + 0.75 * clamped * clamped
+        let pan = max(-0.7, min(0.7, Float(midiNote - 66) / 30.0))
+        voice.gainL = gain * (0.5 * (1.0 - pan)).squareRoot()
+        voice.gainR = gain * (0.5 * (1.0 + pan)).squareRoot()
+
+        // Higher notes ring shorter, like real strings.
+        let pitchFactor = max(0.0, min(1.0, Float(midiNote - 36) / 60.0))
+
+        let ratios: SIMD4<Float>
+        let rates: SIMD4<Float> // decay per second for each partial
+
+        switch currentTimbre {
+        case .grandPiano:
+            // Slightly inharmonic partials, upper ones dying faster.
+            ratios = SIMD4<Float>(1.0, 2.002, 3.006, 4.012)
+            voice.amplitude = SIMD4<Float>(0.60, 0.30, 0.14, 0.08)
+            let base = 1.2 + 2.6 * pitchFactor
+            rates = SIMD4<Float>(base, base * 1.7, base * 2.6, base * 3.8)
+
+        case .electricPiano:
+            // FM pair: partial 0 = carrier, partial 1 = modulator (amplitude = FM index),
+            // partial 2 = soft octave.
+            let modRatio: Float = frequency * 7.0 < nyquistLimit ? 7.0 : 1.0
+            ratios = SIMD4<Float>(1.0, modRatio, 2.0, 0.0)
+            voice.amplitude = SIMD4<Float>(0.75, 0.9, 0.18, 0.0)
+            let base = 1.8 + 1.6 * pitchFactor
+            rates = SIMD4<Float>(base, 9.0, base * 1.5, 1.0)
+
+        case .warmSynth:
+            // Two detuned oscillators + sub + a touch of octave.
+            ratios = SIMD4<Float>(0.997, 1.003, 0.5, 2.0)
+            voice.amplitude = SIMD4<Float>(0.42, 0.42, 0.25, 0.08)
+            let base = 1.0 + 1.0 * pitchFactor
+            rates = SIMD4<Float>(base, base, base, base * 2.0)
+        }
+
+        for i in 0..<4 {
+            if frequency * ratios[i] > nyquistLimit {
+                voice.amplitude[i] = 0.0 // would alias
+            }
+            voice.increment[i] = omega * ratios[i]
+            voice.decay[i] = Float(exp(Double(-rates[i] / rate)))
+        }
+
+        voices[slot] = voice
     }
-    
+
     public func noteOff(midiNote: Int) {
-        voiceLock.lock()
-        defer { voiceLock.unlock() }
-        
-        if var voice = voices[midiNote] {
-            voice.isReleasing = true
-            voices[midiNote] = voice
+        lock.lock()
+        defer { lock.unlock() }
+        for index in voices.indices where voices[index].active && voices[index].midi == midiNote {
+            voices[index].releasing = true
         }
     }
-    
+
     public func stopAllNotes() {
-        voiceLock.lock()
-        defer { voiceLock.unlock() }
-        voices.removeAll()
+        lock.lock()
+        defer { lock.unlock() }
+        for index in voices.indices where voices[index].active {
+            voices[index].releasing = true
+        }
+    }
+
+    // MARK: - Render (audio thread)
+
+    private func render(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>?, frames: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let rate = sampleRate
+        let twoPi = 2.0 * Float.pi
+        let attackStep = 1.0 / (0.004 * rate)                       // 4 ms fade-in
+        let releaseStep = Float(exp(Double(-1.0 / (0.09 * rate))))   // ~90 ms release
+        let master = masterVolume * 0.6
+        var anyActive = false
+
+        for index in voices.indices where voices[index].active {
+            anyActive = true
+            var voice = voices[index]
+
+            for frame in 0..<frames {
+                var sample: Float
+                let env = voice.envelope
+                let amp = voice.amplitude
+
+                if voice.timbre == .electricPiano {
+                    let modulation = amp[1] * env[1] * sin(voice.phase[1])
+                    sample = amp[0] * env[0] * sin(voice.phase[0] + modulation)
+                    sample += amp[2] * env[2] * sin(voice.phase[2])
+                } else {
+                    sample = amp[0] * env[0] * sin(voice.phase[0])
+                    sample += amp[1] * env[1] * sin(voice.phase[1])
+                    sample += amp[2] * env[2] * sin(voice.phase[2])
+                    sample += amp[3] * env[3] * sin(voice.phase[3])
+                }
+
+                if voice.attack < 1.0 {
+                    sample *= voice.attack
+                    voice.attack = min(1.0, voice.attack + attackStep)
+                }
+                if voice.releasing {
+                    sample *= voice.releaseGain
+                    voice.releaseGain *= releaseStep
+                }
+
+                left[frame] += sample * voice.gainL
+                if let right = right {
+                    right[frame] += sample * voice.gainR
+                }
+
+                voice.phase += voice.increment
+                for i in 0..<4 where voice.phase[i] > twoPi {
+                    voice.phase[i] -= twoPi
+                }
+                voice.envelope *= voice.decay
+
+                if voice.releaseGain < 0.0008 || voice.envelope[0] < 0.0004 {
+                    voice.active = false
+                    break
+                }
+            }
+
+            voices[index] = voice
+        }
+
+        guard anyActive else { return }
+
+        // Master gain + soft limiter so big chords never clip harshly.
+        for frame in 0..<frames {
+            left[frame] = tanh(left[frame] * master)
+        }
+        if let right = right {
+            for frame in 0..<frames {
+                right[frame] = tanh(right[frame] * master)
+            }
+        }
     }
 }

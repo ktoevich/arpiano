@@ -2,129 +2,197 @@ import Foundation
 import RealityKit
 import UIKit
 
-/// Manages 3D visual ModelEntities for piano keys, visual highlighting, scale and key press animation.
-public final class PianoEntity: Entity, HasAnchoring {
-    public let model: PianoKeyboardModel
-    
-    public private(set) var keyEntities: [String: ModelEntity] = [:]
-    public private(set) var initialYPositions: [String: Float] = [:]
-    
-    public var physicalWidth: Float
-    public var physicalDepth: Float
-    public let whiteKeyHeight: Float = 0.016
-    public let blackKeyHeight: Float = 0.026
-    
-    private let boardContainer = Entity()
-    
-    public init(model: PianoKeyboardModel, physicalWidth: Float? = nil) {
+/// The 3D keyboard: thin, flat keys that lie directly on the real surface.
+///
+/// The keys are deliberately almost flat (a few millimetres): the fingers hit the real
+/// table, so tall virtual keys would only hide them. Built once at real piano size;
+/// resizing is done by scaling `root`, never by rebuilding meshes.
+final class PianoBoard {
+    let root = Entity()
+    let model: PianoKeyboardModel
+
+    /// Size in meters at scale 1.0.
+    let baseWidth: Float
+    let baseDepth: Float
+
+    private static let plateHeight: Float = 0.001
+    private static let whiteKeyHeight: Float = 0.003
+    private static let blackKeyHeight: Float = 0.006
+
+    private var keyEntities: [String: ModelEntity] = [:]
+    private var pressedNotes = Set<String>()
+    private var guideNote: String?
+
+    private var whiteMaterial: Material
+    private var blackMaterial: Material
+    private var pressedWhiteMaterial: Material
+    private var pressedBlackMaterial: Material
+    private var guideMaterial: Material
+
+    init(model: PianoKeyboardModel, opacity: Float) {
         self.model = model
-        let width = physicalWidth ?? model.preset.defaultWidth
-        self.physicalWidth = width
-        // Proportional key depth: ~14cm depth for 25-key, ~16cm for 88-key
-        self.physicalDepth = min(0.20, max(0.12, width * (model.preset == .full88 ? 0.16 : 0.32)))
-        super.init()
-        addChild(boardContainer)
-        build3DKeyboard()
+        self.baseWidth = model.baseWidth
+        self.baseDepth = model.baseDepth
+
+        whiteMaterial = Self.makeMaterial(UIColor(white: 0.97, alpha: 1.0), opacity: opacity)
+        blackMaterial = Self.makeMaterial(UIColor(white: 0.07, alpha: 1.0), opacity: min(1.0, opacity + 0.15))
+        pressedWhiteMaterial = Self.makeMaterial(UIColor.systemGreen, opacity: 0.95, glow: true)
+        pressedBlackMaterial = Self.makeMaterial(UIColor.systemTeal, opacity: 0.95, glow: true)
+        guideMaterial = Self.makeMaterial(UIColor.systemOrange, opacity: 0.95, glow: true)
+
+        build()
     }
-    
-    required init() {
-        fatalError("Use init(model:physicalWidth:) instead")
+
+    // MARK: - Build
+
+    private static func makeMaterial(_ color: UIColor, opacity: Float, glow: Bool = false) -> Material {
+        var material = PhysicallyBasedMaterial()
+        material.baseColor = PhysicallyBasedMaterial.BaseColor(tint: color)
+        material.roughness = PhysicallyBasedMaterial.Roughness(floatLiteral: 0.45)
+        material.metallic = PhysicallyBasedMaterial.Metallic(floatLiteral: 0.0)
+        if glow {
+            material.emissiveColor = PhysicallyBasedMaterial.EmissiveColor(color: color)
+            material.emissiveIntensity = 0.8
+        }
+        if opacity < 0.99 {
+            let clamped = max(0.05, opacity)
+            material.blending = .transparent(opacity: PhysicallyBasedMaterial.Opacity(floatLiteral: clamped))
+        }
+        return material
     }
-    
-    public func updateScale(newWidth: Float) {
-        self.physicalWidth = max(0.25, min(2.0, newWidth))
-        self.physicalDepth = min(0.20, max(0.12, physicalWidth * (model.preset == .full88 ? 0.16 : 0.32)))
-        
-        // Clear previous entities and rebuild
-        boardContainer.children.removeAll()
-        keyEntities.removeAll()
-        initialYPositions.removeAll()
-        build3DKeyboard()
-    }
-    
-    private func build3DKeyboard() {
-        let whiteMaterial = SimpleMaterial(color: UIColor(white: 0.96, alpha: 0.95), roughness: 0.2, isMetallic: false)
-        let blackMaterial = SimpleMaterial(color: UIColor(white: 0.12, alpha: 0.98), roughness: 0.3, isMetallic: false)
-        
-        // 1. Generate White Keys
+
+    private func build() {
+        let whiteWidth = baseWidth / Float(max(1, model.whiteKeys.count))
+
+        // Dark base plate so the keys read well on any table.
+        let plateMesh = MeshResource.generateBox(
+            width: baseWidth + 0.008,
+            height: Self.plateHeight,
+            depth: baseDepth + 0.008
+        )
+        let plate = ModelEntity(
+            mesh: plateMesh,
+            materials: [Self.makeMaterial(UIColor(white: 0.03, alpha: 1.0), opacity: 0.55)]
+        )
+        plate.position = SIMD3<Float>(0.0, Self.plateHeight * 0.5, 0.0)
+        root.addChild(plate)
+
+        // All white keys share one mesh, all black keys another.
+        let whiteMesh = MeshResource.generateBox(
+            width: whiteWidth * 0.94,
+            height: Self.whiteKeyHeight,
+            depth: baseDepth,
+            cornerRadius: 0.0008
+        )
         for key in model.whiteKeys {
-            let keyW = (key.u1 - key.u0) * physicalWidth
-            let keyD = physicalDepth
-            let mesh = MeshResource.generateBox(width: keyW * 0.96, height: whiteKeyHeight, depth: keyD, cornerRadius: 0.002)
-            let keyEntity = ModelEntity(mesh: mesh, materials: [whiteMaterial])
-            
-            // Add CollisionComponent with box shape so arView.entity(at:) and hitTest detect touches!
-            keyEntity.components.set(CollisionComponent(shapes: [.generateBox(width: keyW * 0.96, height: whiteKeyHeight * 2.0, depth: keyD)]))
-            
-            let localX = (key.centerU - 0.5) * physicalWidth
-            let localZ = (key.centerV - 0.5) * physicalDepth
-            let localY = whiteKeyHeight * 0.5
-            
-            keyEntity.position = SIMD3<Float>(localX, localY, localZ)
-            keyEntity.name = key.name
-            
-            boardContainer.addChild(keyEntity)
-            keyEntities[key.name] = keyEntity
-            initialYPositions[key.name] = localY
-        }
-        
-        // 2. Generate Black Keys
-        for key in model.blackKeys {
-            let keyW = (key.u1 - key.u0) * physicalWidth
-            let keyD = (key.v1 - key.v0) * physicalDepth
-            let mesh = MeshResource.generateBox(width: keyW * 0.92, height: blackKeyHeight, depth: keyD, cornerRadius: 0.002)
-            let keyEntity = ModelEntity(mesh: mesh, materials: [blackMaterial])
-            
-            // Add CollisionComponent with box shape so touches and hits register!
-            keyEntity.components.set(CollisionComponent(shapes: [.generateBox(width: keyW * 0.92, height: blackKeyHeight * 2.0, depth: keyD)]))
-            
-            let localX = (key.centerU - 0.5) * physicalWidth
-            let localZ = (key.centerV - 0.5) * physicalDepth
-            let localY = blackKeyHeight * 0.5 + 0.002
-            
-            keyEntity.position = SIMD3<Float>(localX, localY, localZ)
-            keyEntity.name = key.name
-            
-            boardContainer.addChild(keyEntity)
-            keyEntities[key.name] = keyEntity
-            initialYPositions[key.name] = localY
-        }
-        
-        // Base plate (chassis)
-        let baseMesh = MeshResource.generateBox(width: physicalWidth * 1.02, height: 0.008, depth: physicalDepth * 1.04, cornerRadius: 0.004)
-        let baseMaterial = SimpleMaterial(color: UIColor(red: 0.15, green: 0.16, blue: 0.18, alpha: 1.0), roughness: 0.5, isMetallic: false)
-        let baseEntity = ModelEntity(mesh: baseMesh, materials: [baseMaterial])
-        baseEntity.position = SIMD3<Float>(0, 0.004, 0)
-        boardContainer.addChild(baseEntity)
-    }
-    
-    public func setKeyPressed(_ noteName: String, isPressed: Bool) {
-        guard let entity = keyEntities[noteName],
-              let initialY = initialYPositions[noteName] else { return }
-        
-        let isBlack = model.keysByName[noteName]?.isBlack ?? false
-        
-        if isPressed {
-            entity.position.y = initialY - 0.004
-            let activeColor = isBlack ? UIColor.systemCyan : UIColor.systemGreen
-            entity.model?.materials = [SimpleMaterial(color: activeColor, roughness: 0.1, isMetallic: false)]
-        } else {
-            entity.position.y = initialY
-            let defaultColor = isBlack ? UIColor(white: 0.12, alpha: 0.98) : UIColor(white: 0.96, alpha: 0.95)
-            entity.model?.materials = [SimpleMaterial(color: defaultColor, roughness: 0.25, isMetallic: false)]
-        }
-    }
-    
-    public func highlightGuideKey(_ noteName: String?) {
-        for (name, entity) in keyEntities {
-            let isBlack = model.keysByName[name]?.isBlack ?? false
-            if name == noteName {
-                let guideColor = UIColor.systemOrange
-                entity.model?.materials = [SimpleMaterial(color: guideColor, roughness: 0.1, isMetallic: false)]
-            } else {
-                let defaultColor = isBlack ? UIColor(white: 0.12, alpha: 0.98) : UIColor(white: 0.96, alpha: 0.95)
-                entity.model?.materials = [SimpleMaterial(color: defaultColor, roughness: 0.25, isMetallic: false)]
+            let entity = ModelEntity(mesh: whiteMesh, materials: [whiteMaterial])
+            entity.position = SIMD3<Float>(
+                (key.centerU - 0.5) * baseWidth,
+                Self.plateHeight + Self.whiteKeyHeight * 0.5,
+                0.0
+            )
+            root.addChild(entity)
+            keyEntities[key.name] = entity
+
+            if key.name.hasPrefix("C") {
+                addLabel(key.name, to: entity)
             }
         }
+
+        if let sample = model.blackKeys.first {
+            let blackDepth = (sample.v1 - sample.v0) * baseDepth
+            let blackMesh = MeshResource.generateBox(
+                width: (sample.u1 - sample.u0) * baseWidth,
+                height: Self.blackKeyHeight,
+                depth: blackDepth,
+                cornerRadius: 0.0008
+            )
+            for key in model.blackKeys {
+                let entity = ModelEntity(mesh: blackMesh, materials: [blackMaterial])
+                entity.position = SIMD3<Float>(
+                    (key.centerU - 0.5) * baseWidth,
+                    Self.plateHeight + Self.blackKeyHeight * 0.5,
+                    (key.centerV - 0.5) * baseDepth
+                )
+                root.addChild(entity)
+                keyEntities[key.name] = entity
+            }
+        }
+    }
+
+    /// Flat note name ("C4") printed at the player end of a white key.
+    private func addLabel(_ text: String, to keyEntity: ModelEntity) {
+        // Generate at a comfortable font size and scale down: tiny fonts tessellate badly.
+        let fontSize: CGFloat = 0.1
+        let scale: Float = 0.085
+        let mesh = MeshResource.generateText(
+            text,
+            extrusionDepth: 0.002,
+            font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+            containerFrame: .zero,
+            alignment: .center,
+            lineBreakMode: .byTruncatingTail
+        )
+        let label = ModelEntity(mesh: mesh, materials: [UnlitMaterial(color: UIColor(white: 0.25, alpha: 1.0))])
+        label.scale = SIMD3<Float>(repeating: scale)
+        // Lay the text flat: its "up" points away from the player, its face points to the sky.
+        label.orientation = simd_quatf(angle: -Float.pi / 2.0, axis: SIMD3<Float>(1.0, 0.0, 0.0))
+
+        // After the rotation a mesh point (x, y, z) ends up at (x, z, -y).
+        let center = mesh.bounds.center
+        let rotatedCenter = SIMD3<Float>(center.x, center.z, -center.y) * scale
+        let target = SIMD3<Float>(0.0, Self.whiteKeyHeight * 0.5 + 0.0003, baseDepth * 0.5 - 0.016)
+        label.position = target - rotatedCenter
+        keyEntity.addChild(label)
+    }
+
+    // MARK: - State
+
+    func setPressed(_ noteName: String, isPressed: Bool) {
+        if isPressed {
+            pressedNotes.insert(noteName)
+        } else {
+            pressedNotes.remove(noteName)
+        }
+        refresh(noteName)
+    }
+
+    func releaseAllKeys() {
+        let notes = pressedNotes
+        pressedNotes.removeAll()
+        for note in notes {
+            refresh(note)
+        }
+    }
+
+    func setGuideNote(_ noteName: String?) {
+        guard noteName != guideNote else { return }
+        let previous = guideNote
+        guideNote = noteName
+        if let previous = previous { refresh(previous) }
+        if let noteName = noteName { refresh(noteName) }
+    }
+
+    func setOpacity(_ opacity: Float) {
+        whiteMaterial = Self.makeMaterial(UIColor(white: 0.97, alpha: 1.0), opacity: opacity)
+        blackMaterial = Self.makeMaterial(UIColor(white: 0.07, alpha: 1.0), opacity: min(1.0, opacity + 0.15))
+        for name in keyEntities.keys {
+            refresh(name)
+        }
+    }
+
+    private func refresh(_ noteName: String) {
+        guard let entity = keyEntities[noteName] else { return }
+        let isBlack = model.keysByName[noteName]?.isBlack ?? false
+
+        let material: Material
+        if pressedNotes.contains(noteName) {
+            material = isBlack ? pressedBlackMaterial : pressedWhiteMaterial
+        } else if noteName == guideNote {
+            material = guideMaterial
+        } else {
+            material = isBlack ? blackMaterial : whiteMaterial
+        }
+        entity.model?.materials = [material]
     }
 }

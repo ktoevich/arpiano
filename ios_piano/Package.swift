@@ -4,7 +4,8 @@ import PackageDescription
 let package = Package(
     name: "ARPiano",
     platforms: [
-        .iOS(.v16)
+        .iOS(.v16),
+        .macOS(.v12) // lets `swift test` run the pure-logic tests on a Mac / CI
     ],
     products: [
         .library(
