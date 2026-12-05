@@ -19,7 +19,7 @@ public struct FingerObservation {
     /// [0, 1] position along the key length (far edge → player edge).
     public let v: Float
     /// Height in meters of the depth reading at the fingertip above the surface
-    /// (positive while hovering, drops below zero when the finger lands).
+    /// (about 15 mm and more while hovering, under 10 mm when the finger is down).
     public let height: Float
     public let timestamp: TimeInterval
 
@@ -35,9 +35,9 @@ public struct FingerObservation {
 /// Converts per-finger height measurements into note on / note off events.
 ///
 /// Recordings of the depth sensor show that a finger hovering over the keys reads
-/// clearly above the surface (roughly +5…+40 mm, noisy), while a finger that lands on
-/// the table makes the reading plunge *below* the surface (−5…−20 mm) within a frame
-/// or two and stay there for as long as it is down. A touch is therefore this plunge:
+/// roughly +15…+60 mm above the surface (noisy), while a finger that is down merges
+/// with the table in the depth map and reads about +3…+9 mm. A touch is the fall
+/// from one to the other:
 ///
 /// - a note starts when the height falls to `contactThreshold` or lower, having been at
 ///   least `strokeDrop` higher within the last `strokeWindow` seconds;
@@ -58,10 +58,10 @@ public final class TapDetector {
     public var releaseThreshold: Float { contactThreshold + hysteresis }
 
     /// How far (m) the reading has to fall within `strokeWindow` to count as a press.
-    public var strokeDrop: Float = 0.014
+    public var strokeDrop: Float = 0.007
     public var strokeWindow: TimeInterval = 0.25
     /// A reading this far (m) under the threshold fires without a confirming sample.
-    public var confirmDepth: Float = 0.004
+    public var confirmDepth: Float = 0.002
 
     /// Minimum time between two presses of the same finger.
     public var retriggerInterval: TimeInterval = 0.06
@@ -93,7 +93,7 @@ public final class TapDetector {
     private var fingers: [String: FingerState] = [:]
     private var holders: [Int: Set<String>] = [:] // midi → finger ids holding the key
 
-    public init(keyboard: PianoKeyboardModel, contactThreshold: Float = 0.005, hysteresis: Float = 0.007) {
+    public init(keyboard: PianoKeyboardModel, contactThreshold: Float = 0.011, hysteresis: Float = 0.007) {
         self.keyboard = keyboard
         self.contactThreshold = contactThreshold
         self.hysteresis = hysteresis

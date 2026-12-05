@@ -90,7 +90,7 @@ final class HandTouchPipeline {
 
                 let nearKeyboard = uv.u > -0.1 && uv.u < 1.1 && uv.v > -0.25 && uv.v < 1.25
                 if nearKeyboard && local.y > -0.05 && local.y < 0.25 {
-                    let heightFilter = heightFilters[finger.id] ?? OneEuroFilter1D(minCutoff: 4.0, beta: 30.0, dCutoff: 1.0)
+                    let heightFilter = heightFilters[finger.id] ?? OneEuroFilter1D(minCutoff: 4.0, beta: 60.0, dCutoff: 5.0)
                     heightFilters[finger.id] = heightFilter
                     u = uv.u
                     v = uv.v

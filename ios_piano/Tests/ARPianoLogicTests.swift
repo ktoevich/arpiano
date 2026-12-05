@@ -65,8 +65,8 @@ final class ARPianoLogicTests: XCTestCase {
 
     // MARK: - Tap detector
     //
-    // Heights are depth readings at the fingertip relative to the surface, in mm:
-    // about +10…+40 while hovering, about −5…−20 while the finger is down.
+    // The traces use a contact level of −3 mm: clearly above it while hovering,
+    // clearly below it while the finger is down.
 
     private func makeDetector() -> (TapDetector, PianoKey) {
         let model = PianoKeyboardModel(preset: .keys25)
@@ -132,7 +132,7 @@ final class ARPianoLogicTests: XCTestCase {
     func testSingleNoisySampleDoesNotStartANote() {
         let (detector, c4) = makeDetector()
         // One reading dips just under the threshold and comes straight back.
-        let events = play(detector, key: c4, heightsMM: [20, 21, 19, -5, 20, 21, 19, 20])
+        let events = play(detector, key: c4, heightsMM: [20, 21, 19, -4, 20, 21, 19, 20])
         XCTAssertTrue(events.isEmpty)
     }
 
