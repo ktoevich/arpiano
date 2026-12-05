@@ -147,6 +147,16 @@ final class DepthSampler {
         return SIMD3<Float>(world.x, world.y, world.z)
     }
 
+    /// Where the camera ray through an image point meets the horizontal plane at world height `planeY`.
+    func planePoint(at point: CGPoint, planeY: Float) -> SIMD3<Float>? {
+        let origin = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+        let direction = worldPoint(at: point, depth: 1.0) - origin
+        guard abs(direction.y) > 1e-4 else { return nil }
+        let t = (planeY - origin.y) / direction.y
+        guard t > 0.05, t < 5.0 else { return nil }
+        return origin + direction * t
+    }
+
     /// Normalized image point where a world position is seen, if it is in front of the camera and in frame.
     func project(_ world: SIMD3<Float>) -> CGPoint? {
         let cam = viewMatrix * SIMD4<Float>(world.x, world.y, world.z, 1.0)

@@ -18,8 +18,8 @@ public struct FingerObservation {
     public let u: Float
     /// [0, 1] position along the key length (far edge → player edge).
     public let v: Float
-    /// Height in meters above the "finger resting on the surface" level
-    /// (≈ 0 when the finger touches the table, positive when lifted).
+    /// Height in meters of the depth reading at the fingertip above the surface
+    /// (positive while hovering, drops below zero when the finger lands).
     public let height: Float
     public let timestamp: TimeInterval
 
@@ -34,45 +34,34 @@ public struct FingerObservation {
 
 /// Converts per-finger height measurements into note on / note off events.
 ///
-/// The depth sensor is only accurate to several millimetres and its error differs from
-/// finger to finger and from place to place, so a touch is not judged against one fixed
-/// height. Instead every finger carries its own *touch level*: the height the sensor
-/// reports while that finger is really down. It is learned while playing:
+/// Recordings of the depth sensor show that a finger hovering over the keys reads
+/// clearly above the surface (roughly +5…+40 mm, noisy), while a finger that lands on
+/// the table makes the reading plunge *below* the surface (−5…−20 mm) within a frame
+/// or two and stay there for as long as it is down. A touch is therefore this plunge:
 ///
-/// - it follows the lowest readings of the finger (a finger cannot go below the table);
-/// - it follows the reading while the finger holds a key;
-/// - a finger that comes down and stops slightly above the expected level teaches the
-///   detector that this is where the table is for it (and plays the note).
+/// - a note starts when the height falls to `contactThreshold` or lower, having been at
+///   least `strokeDrop` higher within the last `strokeWindow` seconds;
+/// - it ends when the finger rises by `hysteresis` above the lowest height it was held
+///   at, slides off the key, or disappears from view.
 ///
-/// The level may differ from the calibrated zero by at most `maxLevelOffset`, so a finger
-/// hovering high above the keys can never redefine the table.
-///
-/// A note starts when a finger travels down by at least `hysteresis` and ends up within
-/// `contactThreshold` of its touch level. It ends when the finger rises by `hysteresis`
-/// above the height it was held at, slides off the key, or disappears from view.
-/// Single noisy samples neither start nor end a note.
-/// Fingers that are already resting on the surface when first seen never trigger.
+/// Readings just under the threshold need a second sample to count, and a marginal lift
+/// needs a second sample to release, so single noisy samples rarely start or cut a note.
+/// Fingers that are already down when first seen never trigger.
 public final class TapDetector {
     public var keyboard: PianoKeyboardModel
 
-    /// Height (m) above a finger's touch level below which it counts as touching.
+    /// Height (m, relative to the surface; normally negative) a reading must fall to.
     public var contactThreshold: Float
-    /// Height (m) a finger has to travel down to press and up to release.
+    /// Height (m) a finger has to rise above its held level to release the note.
     public var hysteresis: Float
-    /// Nominal release height for a finger whose touch level is the calibrated zero.
+    /// Below this height (m) an unpressed finger is shown as close to the surface.
     public var releaseThreshold: Float { contactThreshold + hysteresis }
 
-    /// How far (m) a finger's learned touch level may differ from the calibrated zero.
-    public var maxLevelOffset: Float = 0.006
-    /// A finger that stays this still (m) for `dwellTime` after a downstroke has landed.
-    public var stillTolerance: Float = 0.003
-    public var dwellTime: TimeInterval = 0.09
-    /// How far (m) above the touch zone a finger may stop and still be taken as landed.
-    public var dwellMargin: Float = 0.004
-    /// Speed (m/s) at which a learned touch level drifts back to the calibrated zero.
-    public var levelRelaxSpeed: Float = 0.0005
-    /// Time constant (s) with which the touch level follows a finger holding a key.
-    public var levelAdaptTime: Float = 0.25
+    /// How far (m) the reading has to fall within `strokeWindow` to count as a press.
+    public var strokeDrop: Float = 0.008
+    public var strokeWindow: TimeInterval = 0.25
+    /// A reading this far (m) under the threshold fires without a confirming sample.
+    public var confirmDepth: Float = 0.004
 
     /// Minimum time between two presses of the same finger.
     public var retriggerInterval: TimeInterval = 0.06
@@ -83,32 +72,28 @@ public final class TapDetector {
         var pressedKey: PianoKey?
         /// Lowest height seen while holding the current key.
         var heldLevel: Float = 0.0
-        /// Learned height reading of this finger when it is on the surface.
-        var touchLevel: Float = 0.0
-        var peakHeight: Float
+        /// Recent heights of the unpressed finger (each the lower of two consecutive
+        /// samples, so one high outlier cannot fake a downstroke).
+        var recent: [(time: TimeInterval, height: Float)] = []
         var lastHeight: Float
         var lastTimestamp: TimeInterval
         var wasInZone = false
         var wasAboveRelease = false
-        var stillAnchor: Float
-        var stillStart: TimeInterval
         var downSpeed: Float = 0.0
         var lastPressTime: TimeInterval = -10.0
 
-        mutating func restartMotion(height: Float, timestamp: TimeInterval) {
-            peakHeight = height
+        mutating func restartMotion() {
+            recent.removeAll(keepingCapacity: true)
             downSpeed = 0.0
             wasInZone = false
             wasAboveRelease = false
-            stillAnchor = height
-            stillStart = timestamp
         }
     }
 
     private var fingers: [String: FingerState] = [:]
     private var holders: [Int: Set<String>] = [:] // midi → finger ids holding the key
 
-    public init(keyboard: PianoKeyboardModel, contactThreshold: Float = 0.008, hysteresis: Float = 0.007) {
+    public init(keyboard: PianoKeyboardModel, contactThreshold: Float = -0.003, hysteresis: Float = 0.007) {
         self.keyboard = keyboard
         self.contactThreshold = contactThreshold
         self.hysteresis = hysteresis
@@ -132,9 +117,9 @@ public final class TapDetector {
         return result
     }
 
-    /// Learned touch level (m, relative to the calibrated zero) of a tracked finger.
-    public func touchLevel(for fingerId: String) -> Float? {
-        return fingers[fingerId]?.touchLevel
+    /// Highest recent height (m) of an unpressed finger: what a downstroke is measured from.
+    public func strokePeak(for fingerId: String) -> Float? {
+        return fingers[fingerId]?.recent.map { $0.height }.max()
     }
 
     public func update(observations: [FingerObservation], timestamp: TimeInterval) -> [PianoTapEvent] {
@@ -145,47 +130,27 @@ public final class TapDetector {
             seen.insert(obs.id)
             let height = obs.height
 
-            var state = fingers[obs.id] ?? FingerState(
-                peakHeight: height,
-                lastHeight: height,
-                lastTimestamp: obs.timestamp,
-                stillAnchor: height,
-                stillStart: obs.timestamp
-            )
+            var state = fingers[obs.id] ?? FingerState(lastHeight: height, lastTimestamp: obs.timestamp)
 
             var previousHeight = state.lastHeight
-            var dt = Float(obs.timestamp - state.lastTimestamp)
+            let dt = Float(obs.timestamp - state.lastTimestamp)
             if dt > 0.3 {
                 // Tracking gap: forget motion history so a stale peak cannot fire a note.
                 if let key = state.pressedKey {
                     release(key: key, fingerId: obs.id, events: &events)
                     state.pressedKey = nil
                 }
-                state.restartMotion(height: height, timestamp: obs.timestamp)
+                state.restartMotion()
                 previousHeight = height
-                dt = 0.0
             } else if dt > 1e-4 {
                 let instantaneous = (previousHeight - height) / dt
                 state.downSpeed = max(state.downSpeed * 0.6, instantaneous)
-            } else {
-                dt = 0.0
             }
             state.lastHeight = height
             state.lastTimestamp = obs.timestamp
 
-            if abs(height - state.stillAnchor) > stillTolerance {
-                state.stillAnchor = height
-                state.stillStart = obs.timestamp
-            }
-
             if let key = state.pressedKey {
                 state.heldLevel = min(state.heldLevel, height)
-                // A held finger is on the table by definition: learn what the sensor reads
-                // (but not from the first samples of the finger leaving the key).
-                if height - state.heldLevel <= hysteresis * 0.5 {
-                    let blend = min(1.0, dt / max(levelAdaptTime, 1e-3))
-                    state.touchLevel = clampLevel(state.touchLevel + (height - state.touchLevel) * blend)
-                }
 
                 // Small margin so jitter on a key border does not cut the note.
                 let stillOnKey = key.contains(
@@ -201,44 +166,26 @@ public final class TapDetector {
                 if lifted || !stillOnKey {
                     release(key: key, fingerId: obs.id, events: &events)
                     state.pressedKey = nil
-                    state.restartMotion(height: height, timestamp: obs.timestamp)
+                    state.restartMotion()
+                    state.recent.append((time: obs.timestamp, height: height))
                 }
             } else {
-                // Two-sample extremes, so one noisy reading cannot move the peak or the level.
-                state.peakHeight = max(state.peakHeight, min(height, previousHeight))
-                let low = max(height, previousHeight)
-                if low < state.touchLevel {
-                    state.touchLevel = clampLevel(low)
-                } else if state.touchLevel < 0.0 {
-                    state.touchLevel = min(0.0, state.touchLevel + levelRelaxSpeed * dt)
-                } else {
-                    state.touchLevel = max(0.0, state.touchLevel - levelRelaxSpeed * dt)
+                state.recent.append((time: obs.timestamp, height: min(height, previousHeight)))
+                let oldest = obs.timestamp - strokeWindow
+                while let first = state.recent.first, first.time < oldest {
+                    state.recent.removeFirst()
+                }
+                var peak = height
+                for sample in state.recent where sample.height > peak {
+                    peak = sample.height
                 }
 
-                let travelled = state.peakHeight - height >= hysteresis
-                let inZone = height <= state.touchLevel + contactThreshold
-                var landed = false
-                var strokeEnded = false
-
-                if inZone {
-                    // Deep in the zone fires at once; near its top needs a second sample.
-                    let deep = height <= state.touchLevel + contactThreshold * 0.5
-                    if deep || state.wasInZone {
-                        landed = travelled
-                        strokeEnded = true
-                    }
-                } else if travelled,
-                          height <= state.touchLevel + contactThreshold + dwellMargin,
-                          obs.timestamp - state.stillStart >= dwellTime {
-                    // Came down and stopped a little above the expected level:
-                    // this is where the sensor sees the table for this finger.
-                    state.touchLevel = clampLevel(height - contactThreshold * 0.5)
-                    landed = true
-                    strokeEnded = true
-                }
+                let inZone = height <= contactThreshold
+                let confirmed = height <= contactThreshold - confirmDepth || state.wasInZone
                 state.wasInZone = inZone
 
-                if landed,
+                if inZone, confirmed,
+                   peak - height >= strokeDrop,
                    (obs.timestamp - state.lastPressTime) >= retriggerInterval,
                    let key = keyboard.keyAt(u: obs.u, v: obs.v) {
                     var ids = holders[key.midiNote] ?? Set<String>()
@@ -255,13 +202,8 @@ public final class TapDetector {
                     }
                     state.pressedKey = key
                     state.heldLevel = height
-                    state.wasAboveRelease = false
                     state.lastPressTime = obs.timestamp
-                }
-                if strokeEnded {
-                    // The downstroke is consumed whether or not it produced a note.
-                    state.peakHeight = height
-                    state.downSpeed = 0.0
+                    state.restartMotion()
                 }
             }
 
@@ -295,10 +237,6 @@ public final class TapDetector {
         return events
     }
 
-    private func clampLevel(_ level: Float) -> Float {
-        return max(-maxLevelOffset, min(maxLevelOffset, level))
-    }
-
     private func release(key: PianoKey, fingerId: String, events: inout [PianoTapEvent]) {
         var ids = holders[key.midiNote] ?? Set<String>()
         guard ids.contains(fingerId) else { return }
@@ -311,9 +249,9 @@ public final class TapDetector {
         }
     }
 
-    /// Maps the downward finger speed (m/s) to a note velocity in [0.35, 1.0].
+    /// Maps the speed of the falling reading (m/s) to a note velocity in [0.35, 1.0].
     private static func velocity(forDownSpeed speed: Float) -> Float {
-        let ratio = (speed - 0.05) / 0.45
+        let ratio = (speed - 0.1) / 0.9
         return max(0.35, min(1.0, 0.35 + 0.65 * ratio))
     }
 }

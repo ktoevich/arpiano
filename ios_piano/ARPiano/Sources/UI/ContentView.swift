@@ -98,17 +98,6 @@ struct ContentView: View {
                     .allowsHitTesting(false)
             }
 
-            if let text = coordinator.calibrationText {
-                Text(text)
-                    .font(.title3.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 14)
-                    .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16))
-                    .allowsHitTesting(false)
-            }
-
             VStack(spacing: 0) {
                 topBar
                 Spacer(minLength: 0)
@@ -363,28 +352,11 @@ struct SettingsSheetView: View {
 
                 Section(
                     header: Text("Касание пальцев (LiDAR)"),
-                    footer: Text("Калибровка измеряет, как датчик видит ваши пальцы, лежащие на столе; дальше уровень стола для каждого пальца подстраивается сам во время игры. Если ноты срабатывают сами — уменьшите порог, если не срабатывают — увеличьте. Включите «Высоту в мм», чтобы видеть измерения: у лежащего пальца должно быть около 0. «Запись диагностики» 15 секунд сохраняет измерения в файл, которым можно поделиться.")
+                    footer: Text("Когда палец касается стола, показание датчика у его кончика резко проваливается ниже нуля — по этому провалу и звучит нота. Включите «Высоту в мм», чтобы видеть показания: над клавишами они положительные, при касании отрицательные. Если ноты срабатывают сами — сдвиньте порог ниже (например, −6), если касания пропускаются — выше (например, 0). «Запись диагностики» 15 секунд сохраняет измерения в файл, которым можно поделиться.")
                 ) {
-                    Button {
-                        dismiss()
-                        coordinator.startCalibration()
-                    } label: {
-                        Label(
-                            coordinator.isCalibrated ? "Откалибровать заново" : "Калибровка касания",
-                            systemImage: "hand.point.down.fill"
-                        )
-                    }
-                    .disabled(coordinator.placement != .placed)
-
-                    if coordinator.isCalibrated {
-                        Button("Сбросить калибровку", role: .destructive) {
-                            coordinator.resetCalibration()
-                        }
-                    }
-
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Порог касания: \(Int(coordinator.touchThresholdMM.rounded())) мм")
-                        Slider(value: $coordinator.touchThresholdMM, in: 3...25, step: 1)
+                        Slider(value: $coordinator.touchThresholdMM, in: -12...6, step: 1)
                     }
 
                     Toggle("Показывать точки пальцев", isOn: $coordinator.showFingers)

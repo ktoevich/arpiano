@@ -17,7 +17,7 @@ struct FingerDot: Identifiable {
     /// View-normalized position (0…1, origin top-left).
     let point: CGPoint
     let level: Level
-    /// Height above the calibrated touch level, millimetres.
+    /// Depth reading at the fingertip relative to the surface, millimetres.
     let heightMM: Int?
 }
 
@@ -47,10 +47,6 @@ private enum Store {
         return InstrumentTimbre(rawValue: defaults.string(forKey: "timbre") ?? "") ?? .grandPiano
     }
 
-    static var restHeights: [String: Float] {
-        guard let stored = defaults.dictionary(forKey: "restHeights") as? [String: Double] else { return [:] }
-        return stored.mapValues { Float($0) }
-    }
 }
 
 /// Connects ARKit, hand tracking, tap detection, audio and the UI.
@@ -63,8 +59,6 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var statusText: String = "Запуск камеры…"
     @Published private(set) var statusIsGood: Bool = false
     @Published private(set) var widthCm: Float = 0.0
-    @Published private(set) var calibrationText: String?
-    @Published private(set) var isCalibrated: Bool = false
     @Published private(set) var isLogging: Bool = false
     /// CSV with the last recorded touch measurements, ready to be shared.
     @Published private(set) var logURL: URL?
@@ -84,10 +78,10 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    /// How close (mm above the resting level) a finger must come to count as a touch.
-    @Published var touchThresholdMM: Float = Store.float("touchThresholdMM", 8.0) {
+    /// Depth reading (mm relative to the surface) a fingertip must fall to to count as a touch.
+    @Published var touchThresholdMM: Float = Store.float("contactLevelMM", PianoAppCoordinator.defaultContactLevelMM) {
         didSet {
-            Store.defaults.set(touchThresholdMM, forKey: "touchThresholdMM")
+            Store.defaults.set(touchThresholdMM, forKey: "contactLevelMM")
             tapDetector.contactThreshold = touchThresholdMM / 1000.0
         }
     }
@@ -146,17 +140,13 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
 
     /// LiDAR-measured offset (m) of the real surface from the keyboard plane, smoothed.
     private var surfaceBias: Float = 0.0
-    /// Per-finger height (m) of the finger's upper side while it rests on the surface.
-    private var restHeights: [String: Float] = Store.restHeights
-    private static let defaultFingerRest: Float = 0.011
-    private static let defaultThumbRest: Float = 0.016
+    static let defaultContactLevelMM: Float = -3.0
+    /// How far outside the key area (fraction of its width / depth) a finger still plays.
+    private static let edgeToleranceU: Float = 0.02
+    private static let edgeToleranceV: Float = 0.15
 
     private var trackingProblem: String? = "Запуск камеры…"
     private var sessionProblem: String?
-
-    private var calibrationRun = 0
-    private var isCollectingCalibration = false
-    private var calibrationSamples: [String: [Float]] = [:]
 
     private var logLines: [String] = []
     private var logStart: TimeInterval?
@@ -173,12 +163,11 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
         keyboardModel = model
         tapDetector = TapDetector(
             keyboard: model,
-            contactThreshold: Store.float("touchThresholdMM", 8.0) / 1000.0,
+            contactThreshold: Store.float("contactLevelMM", Self.defaultContactLevelMM) / 1000.0,
             hysteresis: 0.007
         )
         super.init()
 
-        isCalibrated = !restHeights.isEmpty
         audio.timbre = timbre
         audio.volume = volume
 
@@ -245,7 +234,6 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func movePiano() {
-        cancelCalibration()
         silenceEverything()
         surface.beginMove()
         syncPlacement()
@@ -261,7 +249,6 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func resetAR() {
-        cancelCalibration()
         silenceEverything()
         sessionProblem = nil
         trackingProblem = "Запуск камеры…"
@@ -353,79 +340,6 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
         surface.board?.setGuideNote(trainer.targetNote)
     }
 
-    // MARK: - Touch calibration
-
-    /// Measures how high each finger reads while it simply rests on the table,
-    /// so "touching" is judged relative to that instead of a guessed thickness.
-    func startCalibration() {
-        guard placement == .placed, surface.supportsSceneDepth else { return }
-        calibrationRun += 1
-        let run = calibrationRun
-        isCollectingCalibration = false
-        calibrationSamples.removeAll()
-        handle(tapDetector.releaseAll())
-
-        let steps: [(delay: Double, text: String)] = [
-            (0.0, "Положите пальцы обеих рук на клавиши… 3"),
-            (1.0, "Положите пальцы обеих рук на клавиши… 2"),
-            (2.0, "Положите пальцы обеих рук на клавиши… 1"),
-            (3.0, "Не двигайтесь — измеряю…")
-        ]
-        for step in steps {
-            DispatchQueue.main.asyncAfter(deadline: .now() + step.delay) { [weak self] in
-                guard let self = self, self.calibrationRun == run else { return }
-                self.calibrationText = step.text
-                if step.delay >= 3.0 {
-                    self.isCollectingCalibration = true
-                }
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
-            guard let self = self, self.calibrationRun == run else { return }
-            self.finishCalibration(run: run)
-        }
-    }
-
-    private func finishCalibration(run: Int) {
-        isCollectingCalibration = false
-
-        var measured = 0
-        for (id, samples) in calibrationSamples where samples.count >= 10 {
-            let sorted = samples.sorted()
-            let median = sorted[sorted.count / 2]
-            restHeights[id] = max(0.0, min(0.04, median))
-            measured += 1
-        }
-        calibrationSamples.removeAll()
-
-        if measured > 0 {
-            Store.defaults.set(restHeights.mapValues { Double($0) }, forKey: "restHeights")
-            isCalibrated = true
-            calibrationText = "Готово: откалибровано пальцев — \(measured)"
-        } else {
-            calibrationText = "Пальцы не найдены. Держите руки на клавишах в кадре."
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self = self, self.calibrationRun == run else { return }
-            self.calibrationText = nil
-        }
-    }
-
-    func resetCalibration() {
-        cancelCalibration()
-        restHeights.removeAll()
-        Store.defaults.removeObject(forKey: "restHeights")
-        isCalibrated = false
-    }
-
-    private func cancelCalibration() {
-        calibrationRun += 1
-        isCollectingCalibration = false
-        calibrationSamples.removeAll()
-        calibrationText = nil
-    }
-
     // MARK: - Diagnostic log
 
     /// Records every finger measurement for a few seconds of ordinary playing into a CSV
@@ -438,8 +352,8 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
         logURL = nil
         logLines = [
             "# threshold_mm=\(touchThresholdMM) hysteresis_mm=\(tapDetector.hysteresis * 1000.0) "
-                + "calibrated_fingers=\(restHeights.count) width_cm=\(widthCm)",
-            "t,finger,u,v,raw_mm,height_mm,level_mm,pressed,surface_bias_mm,event"
+                + "width_cm=\(widthCm)",
+            "t,finger,u,v,raw_mm,height_mm,peak_mm,pressed,surface_bias_mm,event"
         ]
         isLogging = true
         updateStatus()
@@ -480,7 +394,7 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
         for finger in result.fingers {
             guard let u = finger.u, let v = finger.v,
                   let rawHeight = raw[finger.id], let height = effective[finger.id] else { continue }
-            let level = tapDetector.touchLevel(for: finger.id) ?? 0.0
+            let level = tapDetector.strokePeak(for: finger.id) ?? height
             logLines.append(String(
                 format: "%@,%@,%.3f,%.3f,%.1f,%.1f,%.1f,%d,%@,%@",
                 time, finger.id, u, v, rawHeight * 1000.0, height * 1000.0, level * 1000.0,
@@ -594,7 +508,7 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
 
         // Keep the piano exactly on the real surface: follow the LiDAR-measured offset slowly.
         if let residual = result.surfaceResidual {
-            surfaceBias += (residual - surfaceBias) * 0.15
+            surfaceBias += (residual - surfaceBias) * 0.03
             if abs(surfaceBias) > 0.002 {
                 let step = surfaceBias * 0.08
                 surface.nudgeHeight(by: step)
@@ -608,29 +522,25 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
 
         for finger in result.fingers {
             guard let height = finger.height, let u = finger.u, let v = finger.v else { continue }
-            let aboveSurface = height - surfaceBias
-
-            if isCollectingCalibration, u >= 0.0, u <= 1.0, v >= -0.1, v <= 1.1 {
-                calibrationSamples[finger.id, default: []].append(aboveSurface)
-            }
-
-            let rest = restHeights[finger.id]
-                ?? (finger.isThumb ? Self.defaultThumbRest : Self.defaultFingerRest)
-            let effective = aboveSurface - rest
+            let effective = height - surfaceBias
             effectiveHeights[finger.id] = effective
-            rawHeights[finger.id] = aboveSurface
+            rawHeights[finger.id] = height
 
-            if u >= 0.0, u <= 1.0, v >= 0.0, v <= 1.0 {
+            // Fingertips land right at the edges of the keys as often as inside them:
+            // a finger slightly off the keyboard plays the nearest key.
+            if u >= -Self.edgeToleranceU, u <= 1.0 + Self.edgeToleranceU,
+               v >= -Self.edgeToleranceV, v <= 1.0 + Self.edgeToleranceV {
                 observations.append(FingerObservation(
-                    id: finger.id, u: u, v: v, height: effective, timestamp: result.timestamp
+                    id: finger.id,
+                    u: min(1.0, max(0.0, u)),
+                    v: min(1.0, max(0.0, v)),
+                    height: effective,
+                    timestamp: result.timestamp
                 ))
             }
         }
 
-        // No notes while the user is holding still for calibration.
-        let events = calibrationText != nil
-            ? tapDetector.releaseAll()
-            : tapDetector.update(observations: observations, timestamp: result.timestamp)
+        let events = tapDetector.update(observations: observations, timestamp: result.timestamp)
         handle(events)
 
         if isLogging {

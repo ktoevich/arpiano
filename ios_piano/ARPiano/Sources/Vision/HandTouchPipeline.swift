@@ -18,8 +18,9 @@ struct FingerSample {
     let isThumb: Bool
     /// Fingertip in raw-image normalized coordinates (for the on-screen marker).
     let imagePoint: CGPoint
-    /// Position over the keyboard and height (m) of the finger's upper side above the
-    /// keyboard plane. Nil when there is no depth or the finger is away from the keyboard.
+    /// Position over the keyboard (where the fingertip is if it touches the surface) and
+    /// height (m) of the depth reading at the fingertip above the keyboard plane.
+    /// Nil when there is no depth or the finger is away from the keyboard.
     let u: Float?
     let v: Float?
     let height: Float?
@@ -40,6 +41,9 @@ final class HandTouchPipeline {
     private let tracker = VisionHandPoseTracker()
     private var pointFilters: [String: OneEuroFilter2D] = [:]
     private var heightFilters: [String: OneEuroFilter1D] = [:]
+
+    /// Height (m) of the tracked fingertip point above the surface while the finger is down.
+    private static let fingertipHeight: Float = 0.008
 
     func process(_ input: HandFrameInput) -> HandFrameResult {
         let detected = tracker.detect(pixelBuffer: input.pixelBuffer, orientation: input.orientation)
@@ -76,10 +80,13 @@ final class HandTouchPipeline {
             var height: Float?
 
             // Lower quartile of a 3×3 window = the finger rather than the table behind it.
-            if let fingerDepth = depth.depth(at: samplePoint, radius: 1, quantile: 0.25) {
-                let world = depth.worldPoint(at: tip, depth: fingerDepth)
-                let local = piano.toLocal(world)
-                let uv = piano.uv(local)
+            // The key under the finger comes from the camera ray alone (where the fingertip
+            // is if it touches the surface): the depth reading swings by centimetres along
+            // the ray when a finger lands and would drag the position across the keys.
+            if let fingerDepth = depth.depth(at: samplePoint, radius: 1, quantile: 0.25),
+               let contact = depth.planePoint(at: tip, planeY: piano.position.y + Self.fingertipHeight) {
+                let local = piano.toLocal(depth.worldPoint(at: tip, depth: fingerDepth))
+                let uv = piano.uv(piano.toLocal(contact))
 
                 let nearKeyboard = uv.u > -0.1 && uv.u < 1.1 && uv.v > -0.25 && uv.v < 1.25
                 if nearKeyboard && local.y > -0.05 && local.y < 0.25 {
@@ -127,8 +134,9 @@ final class HandTouchPipeline {
         let steps = 7
         for i in 0..<steps {
             let x = -halfWidth * 0.92 + (piano.width * 0.92) * Float(i) / Float(steps - 1)
-            sample(x: x, z: -halfDepth - margin) // far edge
-            sample(x: x, z: halfDepth + margin)  // player edge
+            // Far edge only: the player edge is where the hands and wrists are.
+            sample(x: x, z: -halfDepth - margin)
+            sample(x: x, z: -halfDepth - margin * 2.5)
         }
         sample(x: -halfWidth - margin, z: 0.0)
         sample(x: halfWidth + margin, z: 0.0)
