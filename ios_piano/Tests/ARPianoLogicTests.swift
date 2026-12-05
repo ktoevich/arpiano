@@ -123,10 +123,13 @@ final class ARPianoLogicTests: XCTestCase {
         let hardEvents = observe(hard, "f1", key: c4, height: 0.002, at: 0.050)
 
         let (soft, _) = makeDetector()
-        _ = observe(soft, "f1", key: c4, height: 0.020, at: 0.000)
-        _ = observe(soft, "f1", key: c4, height: 0.016, at: 0.100)
-        _ = observe(soft, "f1", key: c4, height: 0.012, at: 0.200)
-        let softEvents = observe(soft, "f1", key: c4, height: 0.006, at: 0.300)
+        var softEvents: [PianoTapEvent] = []
+        let softPath: [(Float, TimeInterval)] = [
+            (0.020, 0.000), (0.016, 0.100), (0.012, 0.200), (0.006, 0.300), (0.005, 0.333)
+        ]
+        for (height, time) in softPath {
+            softEvents += observe(soft, "f1", key: c4, height: height, at: time)
+        }
 
         guard let hardVelocity = hardEvents.first?.velocity,
               let softVelocity = softEvents.first?.velocity else {
@@ -134,6 +137,71 @@ final class ARPianoLogicTests: XCTestCase {
             return
         }
         XCTAssertGreaterThan(hardVelocity, softVelocity)
+    }
+
+    /// Feeds a height trace at 30 Hz and returns every event it produced.
+    private func play(_ detector: TapDetector, key: PianoKey, heightsMM: [Float],
+                      from start: TimeInterval = 0.0) -> [PianoTapEvent] {
+        var events: [PianoTapEvent] = []
+        for (index, mm) in heightsMM.enumerated() {
+            events += observe(detector, "f1", key: key, height: mm / 1000.0,
+                              at: start + Double(index) / 30.0)
+        }
+        return events
+    }
+
+    func testSingleNoisySampleDoesNotStartANote() {
+        let (detector, c4) = makeDetector()
+        // Hovering at ~20 mm with one reading that dips to the top of the touch zone.
+        let events = play(detector, key: c4, heightsMM: [20, 21, 19, 7, 20, 21, 19, 20])
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testSingleNoisySampleDoesNotCutAHeldNote() {
+        let (detector, c4) = makeDetector()
+        let events = play(detector, key: c4, heightsMM: [25, 2, 1, 2, 11, 2, 1, 3, 2])
+        XCTAssertEqual(events.filter { $0.type == .noteOn }.count, 1)
+        XCTAssertTrue(events.filter { $0.type == .noteOff }.isEmpty)
+        XCTAssertTrue(detector.activeNotes.contains("C4"))
+    }
+
+    func testFingerThatReadsHighOnTheTableIsLearned() {
+        let (detector, c4) = makeDetector()
+        // The sensor shows this finger at ~11 mm while it is actually on the table.
+        let first = play(detector, key: c4, heightsMM: [30, 20, 11, 11, 10, 11, 11, 11])
+        XCTAssertEqual(first.filter { $0.type == .noteOn }.count, 1, "landing by standing still")
+        XCTAssertGreaterThan(detector.touchLevel(for: "f1") ?? 0.0, 0.003)
+
+        let lift = play(detector, key: c4, heightsMM: [20, 30, 30], from: 8.0 / 30.0)
+        XCTAssertEqual(lift.filter { $0.type == .noteOff }.count, 1)
+
+        // Now that the level is known, the next tap sounds as soon as two samples
+        // reach it, without waiting for the finger to settle.
+        let second = play(detector, key: c4, heightsMM: [30, 11, 11], from: 11.0 / 30.0)
+        XCTAssertEqual(second.filter { $0.type == .noteOn }.count, 1)
+    }
+
+    func testFingerThatReadsLowOnTheTableNeedsToComeAllTheWayDown() {
+        let (detector, c4) = makeDetector()
+        // The sensor shows this finger at about −5 mm while it rests on the table.
+        _ = play(detector, key: c4, heightsMM: [-5, -4, -5, -6, -5, -5])
+        XCTAssertLessThan(detector.touchLevel(for: "f1") ?? 0.0, -0.003)
+
+        // Lifted, then lowered to a hover that a fixed 8 mm threshold would call a touch.
+        let hover = play(detector, key: c4, heightsMM: [15, 20, 20, 12, 8, 9, 8, 9, 8], from: 6.0 / 30.0)
+        XCTAssertTrue(hover.isEmpty)
+
+        // Really coming down still plays.
+        let tap = play(detector, key: c4, heightsMM: [15, 20, -4, -5], from: 15.0 / 30.0)
+        XCTAssertEqual(tap.filter { $0.type == .noteOn }.count, 1)
+    }
+
+    func testHighHoverIsNeverLearnedAsTheTable() {
+        let (detector, c4) = makeDetector()
+        // Comes down from 40 mm and stays perfectly still at 18 mm.
+        let events = play(detector, key: c4, heightsMM: [40, 30, 18, 18, 18, 18, 18, 18, 18, 18])
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(detector.touchLevel(for: "f1") ?? 1.0, 0.0, accuracy: 0.0001)
     }
 
     func testTwoFingersOnOneKeyShareTheNote() {

@@ -363,7 +363,7 @@ struct SettingsSheetView: View {
 
                 Section(
                     header: Text("Касание пальцев (LiDAR)"),
-                    footer: Text("Калибровка измеряет, как датчик видит ваши пальцы, лежащие на столе. Если ноты срабатывают сами — уменьшите порог, если не срабатывают — увеличьте. Включите «Высоту в мм», чтобы видеть измерения: у лежащего пальца должно быть около 0.")
+                    footer: Text("Калибровка измеряет, как датчик видит ваши пальцы, лежащие на столе; дальше уровень стола для каждого пальца подстраивается сам во время игры. Если ноты срабатывают сами — уменьшите порог, если не срабатывают — увеличьте. Включите «Высоту в мм», чтобы видеть измерения: у лежащего пальца должно быть около 0. «Запись диагностики» 15 секунд сохраняет измерения в файл, которым можно поделиться.")
                 ) {
                     Button {
                         dismiss()
@@ -390,6 +390,20 @@ struct SettingsSheetView: View {
                     Toggle("Показывать точки пальцев", isOn: $coordinator.showFingers)
                     Toggle("Высота в мм у точек", isOn: $coordinator.showHeights)
                     Toggle("Руки поверх клавиш", isOn: $coordinator.handOcclusion)
+
+                    Button {
+                        dismiss()
+                        coordinator.startDiagnosticLog()
+                    } label: {
+                        Label("Запись диагностики (15 с)", systemImage: "waveform.path.ecg")
+                    }
+                    .disabled(coordinator.placement != .placed || coordinator.isLogging)
+
+                    if let url = coordinator.logURL {
+                        ShareLink(item: url) {
+                            Label("Поделиться записью", systemImage: "square.and.arrow.up")
+                        }
+                    }
                 }
 
                 Section(header: Text("Звук")) {

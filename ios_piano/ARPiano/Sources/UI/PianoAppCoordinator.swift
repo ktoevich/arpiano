@@ -65,6 +65,9 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var widthCm: Float = 0.0
     @Published private(set) var calibrationText: String?
     @Published private(set) var isCalibrated: Bool = false
+    @Published private(set) var isLogging: Bool = false
+    /// CSV with the last recorded touch measurements, ready to be shared.
+    @Published private(set) var logURL: URL?
 
     @Published var preset: KeyboardLayoutPreset = Store.preset {
         didSet {
@@ -154,6 +157,11 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
     private var calibrationRun = 0
     private var isCollectingCalibration = false
     private var calibrationSamples: [String: [Float]] = [:]
+
+    private var logLines: [String] = []
+    private var logStart: TimeInterval?
+    private var logRun = 0
+    private static let logDuration: TimeInterval = 15.0
 
     private var screenTapNotes = Set<String>()
     private var observers: [NSObjectProtocol] = []
@@ -288,9 +296,13 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
                 text = "Поверхность найдена — нажмите «Поставить»"
                 good = true
             case .placed:
-                text = surface.supportsSceneDepth
-                    ? "Играйте пальцами по столу"
-                    : "Нет LiDAR — играйте касаниями по экрану"
+                if isLogging {
+                    text = "Запись диагностики — играйте как обычно…"
+                } else {
+                    text = surface.supportsSceneDepth
+                        ? "Играйте пальцами по столу"
+                        : "Нет LiDAR — играйте касаниями по экрану"
+                }
                 good = true
             }
         }
@@ -414,6 +426,74 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
         calibrationText = nil
     }
 
+    // MARK: - Diagnostic log
+
+    /// Records every finger measurement for a few seconds of ordinary playing into a CSV
+    /// file, so touch detection can be tuned from real sensor data.
+    func startDiagnosticLog() {
+        guard placement == .placed, surface.supportsSceneDepth, !isLogging else { return }
+        logRun += 1
+        let run = logRun
+        logStart = nil
+        logURL = nil
+        logLines = [
+            "# threshold_mm=\(touchThresholdMM) hysteresis_mm=\(tapDetector.hysteresis * 1000.0) "
+                + "calibrated_fingers=\(restHeights.count) width_cm=\(widthCm)",
+            "t,finger,u,v,raw_mm,height_mm,level_mm,pressed,surface_bias_mm,event"
+        ]
+        isLogging = true
+        updateStatus()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.logDuration) { [weak self] in
+            guard let self = self, self.logRun == run else { return }
+            self.finishDiagnosticLog()
+        }
+    }
+
+    private func finishDiagnosticLog() {
+        guard isLogging else { return }
+        isLogging = false
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("arpiano-touch-log.csv")
+        let text = logLines.joined(separator: "\n") + "\n"
+        logLines.removeAll()
+        if (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil {
+            logURL = url
+        }
+        updateStatus()
+    }
+
+    private func log(_ result: HandFrameResult, raw: [String: Float], effective: [String: Float],
+                     events: [PianoTapEvent]) {
+        let start = logStart ?? result.timestamp
+        logStart = start
+        let time = String(format: "%.4f", result.timestamp - start)
+        let bias = String(format: "%.1f", surfaceBias * 1000.0)
+        let pressed = tapDetector.pressedFingerIds
+
+        var eventText: [String: String] = [:]
+        for event in events {
+            let label = (event.type == .noteOn ? "on:" : "off:") + event.key.name
+            eventText[event.fingerId] = eventText[event.fingerId].map { $0 + " " + label } ?? label
+        }
+
+        for finger in result.fingers {
+            guard let u = finger.u, let v = finger.v,
+                  let rawHeight = raw[finger.id], let height = effective[finger.id] else { continue }
+            let level = tapDetector.touchLevel(for: finger.id) ?? 0.0
+            logLines.append(String(
+                format: "%@,%@,%.3f,%.3f,%.1f,%.1f,%.1f,%d,%@,%@",
+                time, finger.id, u, v, rawHeight * 1000.0, height * 1000.0, level * 1000.0,
+                pressed.contains(finger.id) ? 1 : 0, bias, eventText[finger.id] ?? ""
+            ))
+            eventText[finger.id] = nil
+        }
+        // Events of fingers that are no longer measured (lost from view).
+        for (id, label) in eventText {
+            logLines.append("\(time),\(id),,,,,,0,\(bias),\(label)")
+        }
+    }
+
     // MARK: - ARSessionDelegate
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -524,6 +604,7 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
 
         var observations: [FingerObservation] = []
         var effectiveHeights: [String: Float] = [:]
+        var rawHeights: [String: Float] = [:]
 
         for finger in result.fingers {
             guard let height = finger.height, let u = finger.u, let v = finger.v else { continue }
@@ -537,6 +618,7 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
                 ?? (finger.isThumb ? Self.defaultThumbRest : Self.defaultFingerRest)
             let effective = aboveSurface - rest
             effectiveHeights[finger.id] = effective
+            rawHeights[finger.id] = aboveSurface
 
             if u >= 0.0, u <= 1.0, v >= 0.0, v <= 1.0 {
                 observations.append(FingerObservation(
@@ -550,6 +632,10 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
             ? tapDetector.releaseAll()
             : tapDetector.update(observations: observations, timestamp: result.timestamp)
         handle(events)
+
+        if isLogging {
+            log(result, raw: rawHeights, effective: effectiveHeights, events: events)
+        }
 
         guard showFingers else { return }
         let pressed = tapDetector.pressedFingerIds
