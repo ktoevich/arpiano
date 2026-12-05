@@ -134,9 +134,8 @@ final class HandTouchPipeline {
         let steps = 7
         for i in 0..<steps {
             let x = -halfWidth * 0.92 + (piano.width * 0.92) * Float(i) / Float(steps - 1)
-            // Far edge only: the player edge is where the hands and wrists are.
-            sample(x: x, z: -halfDepth - margin)
-            sample(x: x, z: -halfDepth - margin * 2.5)
+            sample(x: x, z: -halfDepth - margin) // far edge
+            sample(x: x, z: halfDepth + margin)  // player edge
         }
         sample(x: -halfWidth - margin, z: 0.0)
         sample(x: halfWidth + margin, z: 0.0)

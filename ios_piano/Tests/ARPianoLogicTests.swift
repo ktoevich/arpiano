@@ -153,7 +153,7 @@ final class ARPianoLogicTests: XCTestCase {
     func testRepressAfterPartialLift() {
         let (detector, c4) = makeDetector()
         // Down, lifted only a little (still close to the surface), down again.
-        let events = play(detector, key: c4, heightsMM: [20, -15, -15, -2, -2, -2, -15, -15])
+        let events = play(detector, key: c4, heightsMM: [20, -15, -15, 2, 2, 2, -15, -15])
         XCTAssertEqual(count(events, .noteOn), 2)
         XCTAssertEqual(count(events, .noteOff), 1)
         XCTAssertTrue(detector.activeNotes.contains("C4"))
@@ -173,7 +173,7 @@ final class ARPianoLogicTests: XCTestCase {
         let hardEvents = play(hard, key: c4, heightsMM: [20, -15])
 
         let (soft, _) = makeDetector()
-        let softEvents = play(soft, key: c4, heightsMM: [6, 2, -2, -5, -8])
+        let softEvents = play(soft, key: c4, heightsMM: [10, 6, 2, -2, -5, -8])
 
         guard let hardVelocity = hardEvents.first?.velocity,
               let softVelocity = softEvents.first?.velocity else {

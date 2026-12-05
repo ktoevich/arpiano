@@ -79,9 +79,9 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     /// Depth reading (mm relative to the surface) a fingertip must fall to to count as a touch.
-    @Published var touchThresholdMM: Float = Store.float("contactLevelMM", PianoAppCoordinator.defaultContactLevelMM) {
+    @Published var touchThresholdMM: Float = Store.float("contactLevelMM2", PianoAppCoordinator.defaultContactLevelMM) {
         didSet {
-            Store.defaults.set(touchThresholdMM, forKey: "contactLevelMM")
+            Store.defaults.set(touchThresholdMM, forKey: "contactLevelMM2")
             tapDetector.contactThreshold = touchThresholdMM / 1000.0
         }
     }
@@ -140,7 +140,7 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
 
     /// LiDAR-measured offset (m) of the real surface from the keyboard plane, smoothed.
     private var surfaceBias: Float = 0.0
-    static let defaultContactLevelMM: Float = -3.0
+    static let defaultContactLevelMM: Float = 5.0
     /// How far outside the key area (fraction of its width / depth) a finger still plays.
     private static let edgeToleranceU: Float = 0.02
     private static let edgeToleranceV: Float = 0.15
@@ -163,7 +163,7 @@ final class PianoAppCoordinator: NSObject, ObservableObject, ARSessionDelegate {
         keyboardModel = model
         tapDetector = TapDetector(
             keyboard: model,
-            contactThreshold: Store.float("contactLevelMM", Self.defaultContactLevelMM) / 1000.0,
+            contactThreshold: Store.float("contactLevelMM2", Self.defaultContactLevelMM) / 1000.0,
             hysteresis: 0.007
         )
         super.init()

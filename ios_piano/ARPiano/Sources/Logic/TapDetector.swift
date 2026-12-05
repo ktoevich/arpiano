@@ -50,7 +50,7 @@ public struct FingerObservation {
 public final class TapDetector {
     public var keyboard: PianoKeyboardModel
 
-    /// Height (m, relative to the surface; normally negative) a reading must fall to.
+    /// Height (m, relative to the surface) a reading must fall to.
     public var contactThreshold: Float
     /// Height (m) a finger has to rise above its held level to release the note.
     public var hysteresis: Float
@@ -58,7 +58,7 @@ public final class TapDetector {
     public var releaseThreshold: Float { contactThreshold + hysteresis }
 
     /// How far (m) the reading has to fall within `strokeWindow` to count as a press.
-    public var strokeDrop: Float = 0.008
+    public var strokeDrop: Float = 0.014
     public var strokeWindow: TimeInterval = 0.25
     /// A reading this far (m) under the threshold fires without a confirming sample.
     public var confirmDepth: Float = 0.004
@@ -93,7 +93,7 @@ public final class TapDetector {
     private var fingers: [String: FingerState] = [:]
     private var holders: [Int: Set<String>] = [:] // midi → finger ids holding the key
 
-    public init(keyboard: PianoKeyboardModel, contactThreshold: Float = -0.003, hysteresis: Float = 0.007) {
+    public init(keyboard: PianoKeyboardModel, contactThreshold: Float = 0.005, hysteresis: Float = 0.007) {
         self.keyboard = keyboard
         self.contactThreshold = contactThreshold
         self.hysteresis = hysteresis
